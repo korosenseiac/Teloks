@@ -140,6 +140,7 @@ class TestDirectMultiPromptAndRouting(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state["skip_non_videos"])
 
     async def test_direct_link_handler_rejects_over_limit_without_reserving_slot(self):
+        self.assertEqual(direct_handler.MAX_DIRECT_LINKS_PER_MESSAGE, 1000)
         user_id = 7002
         many_urls = "\n".join(
             f"https://cdn.example.com/file_{i}.mp4"

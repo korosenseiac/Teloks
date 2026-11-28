@@ -111,7 +111,7 @@ DIRECT_LINK_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-MAX_DIRECT_LINKS_PER_MESSAGE = 50
+MAX_DIRECT_LINKS_PER_MESSAGE = 1000
 
 
 def _clean_direct_url(raw: str) -> str:

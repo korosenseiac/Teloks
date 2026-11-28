@@ -846,7 +846,7 @@ def build_command_guide() -> str:
         "• `/single` — Tambah `/single` bersama berbilang Direct Link (atau arkib Direct) untuk menghantar setiap media sebagai mesej berasingan (bukan album)\n\n"
         "**📥 Link & Fail Disokong (Private Chat)**\n"
         "• **Telegram** — Link mesej private (`t.me/c/...`) & public (`t.me/username/...`), sehingga 50 link/mesej + ekstrak arkib `.zip`/`.rar`\n"
-        "• **Direct Link** — Pautan muat turun terus HTTP/HTTPS, sehingga 50 link/mesej (album secara lalai atau `/single`, pilihan caption sekali untuk semua video) _(guna WARP jika ON)_\n"
+        "• **Direct Link** — Pautan muat turun terus HTTP/HTTPS, sehingga 1000 link/mesej (album secara lalai atau `/single`, pilihan caption sekali untuk semua video) _(guna WARP jika ON)_\n"
         "• **MediaFire** — Pautan fail MediaFire + ekstrak `.zip`/`.rar` _(guna WARP jika ON)_\n"
         "• **Torrent** — Link `magnet:`, URL `.torrent`, atau fail `.torrent` _(guna WARP jika ON; boleh hantar gambar semasa prompt caption sebagai thumbnail khas untuk torrent 1 video)_\n"
         "• **TeraBox** — Pautan kongsi fail & folder TeraBox\n"
