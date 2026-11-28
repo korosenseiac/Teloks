@@ -32,7 +32,7 @@ import contextvars
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import MAX_CONCURRENT_PROCESSES
 
@@ -100,6 +100,17 @@ def has_free_slot(user_id: int) -> bool:
 def slots_for(user_id: int) -> List[ProcessSlot]:
     """Snapshot of the user's slots (safe to iterate while they change)."""
     return list(active_user_processes.get(user_id) or [])
+
+
+def active_jobs_summary() -> Tuple[int, Optional[float]]:
+    """Return ``(total_active_slots, earliest_created_at)`` across all users."""
+    _prune_stale()
+    all_slots: List[ProcessSlot] = []
+    for slots in active_user_processes.values():
+        all_slots.extend(slots)
+    if not all_slots:
+        return 0, None
+    return len(all_slots), min(slot.created_at for slot in all_slots)
 
 
 def get_slot(sid: Optional[str]) -> Optional[ProcessSlot]:

@@ -64,6 +64,15 @@ from app.utils.caption import (
     get_exclude_keyboard, parse_caption_callback, set_caption_thumb,
 )
 from app.utils.media import is_torrent, is_archive, classify, mime, PHOTO_EXTS, VIDEO_EXTS, ext, SKIP_PATTERN, is_video
+from app.utils.system_cleanup import (
+    CATEGORY_LABELS,
+    CleanupResult,
+    SystemStatusSnapshot,
+    clean_leftover_temp_media,
+    collect_system_status,
+    format_bytes,
+    render_progress_bar,
+)
 from app.mediafire.archive import iter_extract_media, count_media_in_archive
 from app.mediafire.streamer import FileStreamer
 import asyncio
@@ -641,6 +650,8 @@ TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 
 # Loop-independent guard preventing concurrent WARP installations from Telegram
 _warp_install_in_progress = False
+# Loop-independent guard preventing concurrent /clean runs from Telegram
+_clean_in_progress = False
 
 
 def split_telegram_message(
@@ -728,7 +739,7 @@ def _owner_denied_text() -> str:
             "⛔ **Akses ditolak.**\n\n"
             "`OWNER_ID` belum dikonfigurasi dalam fail `.env`.\n"
             "Sila tetapkan `OWNER_ID` kepada Telegram User ID pemilik bot "
-            "dan mulakan semula bot untuk menggunakan arahan WARP."
+            "dan mulakan semula bot untuk menggunakan arahan pemilik bot."
         )
     return "⛔ **Akses ditolak.** Arahan ini hanya untuk pemilik bot (Owner only)."
 
@@ -782,6 +793,8 @@ BOT_COMMANDS: List[BotCommand] = [
     BotCommand("warp_off", "Disable WARP proxy routing (Owner)"),
     BotCommand("proxy_off", "Alias for /warp_off (Owner)"),
     BotCommand("warp_status", "Check WARP wireproxy & IP status (Owner)"),
+    BotCommand("status", "Check disk, RAM & leftover temp/media (Owner)"),
+    BotCommand("clean", "Clean leftover temp/media to free disk (Owner)"),
     BotCommand("checkgroup", "Verify & cache backup group (Backup Group)"),
     BotCommand("promote", "Promote user to admin (Backup Group)"),
 ]
@@ -822,6 +835,9 @@ def build_command_guide() -> str:
         "• `/warp_off` — Nyahaktifkan routing WARP proxy & kembali ke sambungan biasa\n"
         "• `/proxy_off` — Alias bagi `/warp_off`\n"
         "• `/warp_status` — Semak pemasangan, servis wireproxy, port tempatan (SOCKS5/HTTP) & IP/trace Cloudflare WARP\n\n"
+        "**🖥️ Sistem & Storan (Owner Only)**\n"
+        "• `/status` — Semak penggunaan cakera keras, RAM & imbas sisa fail temp/media\n"
+        "• `/clean` — Bersihkan sisa fail temp/media untuk bebaskan ruang cakera (tambah `force` untuk paksa)\n\n"
         "**👥 Admin Backup Group (Backup Group Only)**\n"
         "• `/checkgroup` — Semak info debug & simpan cache peer Backup Group ke pangkalan data\n"
         "• `/promote` — Lantik ahli sebagai admin penuh dalam Backup Group (reply mesej, `/promote @username`, atau `/promote <user_id>`)\n\n"
@@ -1379,6 +1395,305 @@ async def warp_callback_handler(client: Client, callback_query):
             await _run_warp_install_flow(msg, force=force, _lock_held=True)
         finally:
             _warp_install_in_progress = False
+
+    else:
+        await callback_query.answer("Tindakan tidak dikenali.", show_alert=True)
+
+
+# ---------------------------------------------------------------------------
+# System status (/status) & leftover temp/media cleanup (/clean) — Owner Only
+# ---------------------------------------------------------------------------
+
+def get_system_status_keyboard(
+    snapshot: Optional[SystemStatusSnapshot],
+) -> InlineKeyboardMarkup:
+    """Build quick inline action buttons for /status."""
+    if snapshot is not None and snapshot.scan.has_leftovers:
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🧹 Bersihkan Sekarang", callback_data="sys_clean"),
+                InlineKeyboardButton("🔄 Refresh", callback_data="sys_status_refresh"),
+            ]
+        ])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh", callback_data="sys_status_refresh")]
+    ])
+
+
+def get_cleanup_result_keyboard() -> InlineKeyboardMarkup:
+    """Build quick inline button to inspect /status after /clean."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Lihat Status", callback_data="sys_status_refresh")]
+    ])
+
+
+def format_system_status_message(snapshot: SystemStatusSnapshot) -> str:
+    """Render a concise Markdown summary of Disk, RAM, and leftover temp/media."""
+    lines = ["🖥️ **Status Sistem & Storan**", ""]
+
+    # Hard Disk
+    lines.append("💾 **Cakera Keras (Disk)**")
+    if snapshot.disk is not None:
+        d = snapshot.disk
+        bar = render_progress_bar(d.percent)
+        lines.append(f"• `{bar}` **{d.percent:.1f}%**")
+        lines.append(
+            f"• Digunakan: `{format_bytes(d.used_bytes)}` / `{format_bytes(d.total_bytes)}`"
+        )
+        lines.append(f"• Tersedia: `{format_bytes(d.free_bytes)}`")
+    else:
+        lines.append("• Tidak tersedia")
+
+    if snapshot.temp_disk is not None:
+        td = snapshot.temp_disk
+        tbar = render_progress_bar(td.percent)
+        lines.append(
+            f"• **Storan Temp** (`{_safe_inline_code(td.path)}`): `{tbar}` **{td.percent:.1f}%** "
+            f"(`{format_bytes(td.free_bytes)}` tersedia)"
+        )
+
+    lines.append("")
+
+    # RAM
+    lines.append("🧠 **Memori (RAM)**")
+    if snapshot.ram is not None:
+        r = snapshot.ram
+        rbar = render_progress_bar(r.percent)
+        lines.append(f"• `{rbar}` **{r.percent:.1f}%**")
+        lines.append(
+            f"• Digunakan: `{format_bytes(r.used_bytes)}` / `{format_bytes(r.total_bytes)}`"
+        )
+        lines.append(f"• Tersedia: `{format_bytes(r.available_bytes)}`")
+        if r.swap_total_bytes > 0:
+            lines.append(
+                f"• Swap: `{format_bytes(r.swap_used_bytes)}` / `{format_bytes(r.swap_total_bytes)}`"
+            )
+        if r.process_rss_bytes is not None:
+            lines.append(f"• Bot RSS: `{format_bytes(r.process_rss_bytes)}`")
+    else:
+        lines.append("• Tidak tersedia")
+
+    lines.append("")
+    lines.append(f"⚙️ **Proses Aktif:** `{snapshot.active_jobs}`")
+    lines.append("")
+
+    # Leftover Temp / Media
+    scan = snapshot.scan
+    lines.append("🧹 **Sisa Fail Temp / Media**")
+    if scan.has_leftovers:
+        lines.append(
+            f"• ⚠️ **Dikesan:** `{scan.total_items}` item (`{scan.total_files}` fail) — "
+            f"**{format_bytes(scan.total_bytes)}**"
+        )
+        by_cat = sorted(
+            scan.by_category().items(),
+            key=lambda kv: (-kv[1][1], kv[0]),
+        )
+        for cat, (cnt, sz) in by_cat:
+            label = CATEGORY_LABELS.get(cat, cat.title())
+            lines.append(f"  ├ {label}: `{cnt}` item (`{format_bytes(sz)}`)")
+        lines.append("• 💡 Taip `/clean` atau tekan butang di bawah untuk bersihkan.")
+    else:
+        lines.append("• ✅ Tiada sisa temp/media dikesan (storan bersih).")
+
+    if scan.protected_items:
+        lines.append(
+            f"• 🔒 **Dilindungi (proses aktif):** `{len(scan.protected_items)}` item "
+            f"(`{format_bytes(scan.protected_bytes)}`)"
+        )
+
+    return truncate_telegram_text("\n".join(lines))
+
+
+def format_cleanup_result_message(result: CleanupResult) -> str:
+    """Render a concise Markdown summary after running /clean."""
+    lines: List[str] = []
+
+    if result.removed_items > 0:
+        lines.extend([
+            "🧹 **Pembersihan Temp/Media Selesai!**",
+            "",
+            f"• **Dipadam:** `{result.removed_items}` item (`{result.removed_files}` fail)",
+            f"• **Ruang Dibebaskan:** **{format_bytes(result.freed_bytes)}**",
+        ])
+        if result.categories_cleaned:
+            by_cat = sorted(
+                result.categories_cleaned.items(),
+                key=lambda kv: (-kv[1][1], kv[0]),
+            )
+            for cat, (cnt, sz) in by_cat:
+                label = CATEGORY_LABELS.get(cat, cat.title())
+                lines.append(f"  ├ {label}: `{cnt}` item (`{format_bytes(sz)}`)")
+    elif result.failed_items:
+        lines.extend([
+            "⚠️ **Pembersihan Gagal Sebahagian / Penuh**",
+            "",
+            "• Tiada item berjaya dipadam.",
+        ])
+    else:
+        lines.extend([
+            "✅ **Storan Sudah Bersih**",
+            "",
+            "• Tiada sisa fail temp/media yang perlu dipadam.",
+        ])
+
+    if result.skipped_in_use > 0:
+        lines.extend([
+            "",
+            f"🔒 **Dilindungi (proses aktif):** `{result.skipped_in_use}` item "
+            f"(`{format_bytes(result.skipped_in_use_bytes)}`) dilepaskan supaya "
+            "muat turun aktif tidak terganggu.",
+            "• Tunggu proses selesai, guna `/cancel`, atau `/clean force` untuk paksa.",
+        ])
+
+    if result.failed_items:
+        lines.extend(["", f"⚠️ **Gagal dipadam ({len(result.failed_items)}):**"])
+        for name, err in result.failed_items[:5]:
+            lines.append(
+                f"• `{_safe_inline_code(name)}`: `{_safe_inline_code(err)}`"
+            )
+        if len(result.failed_items) > 5:
+            lines.append(f"• … dan `{len(result.failed_items) - 5}` lagi")
+
+    if result.disk_after is not None:
+        da = result.disk_after
+        bar = render_progress_bar(da.percent)
+        lines.extend([
+            "",
+            f"💾 **Cakera Kini:** `{bar}` **{da.percent:.1f}%**",
+            f"• Tersedia: `{format_bytes(da.free_bytes)}` / `{format_bytes(da.total_bytes)}`",
+        ])
+
+    return truncate_telegram_text("\n".join(lines))
+
+
+async def _handle_system_status(message: Message) -> None:
+    status_msg = await message.reply_text(
+        "🔄 **Memeriksa status sistem & sisa fail temp/media...**"
+    )
+    try:
+        snapshot = await asyncio.to_thread(collect_system_status)
+    except Exception as exc:
+        err_msg = _safe_inline_code(str(exc) or type(exc).__name__)
+        await safe_edit(
+            status_msg,
+            truncate_telegram_text(f"❌ **Gagal memeriksa status sistem**\n\n⚠️ `{err_msg}`"),
+        )
+        return
+    await safe_edit(
+        status_msg,
+        format_system_status_message(snapshot),
+        reply_markup=get_system_status_keyboard(snapshot),
+    )
+
+
+async def _handle_system_clean(message: Message, force: bool = False) -> None:
+    global _clean_in_progress
+    if _clean_in_progress:
+        await message.reply_text("⏳ Pembersihan sedang berjalan. Sila tunggu.")
+        return
+
+    _clean_in_progress = True
+    try:
+        status_msg = await message.reply_text(
+            "🧹 **Mengimbas & membersihkan sisa fail temp/media...**"
+        )
+        try:
+            result = await asyncio.to_thread(clean_leftover_temp_media, force=force)
+        except Exception as exc:
+            err_msg = _safe_inline_code(str(exc) or type(exc).__name__)
+            await safe_edit(
+                status_msg,
+                truncate_telegram_text(
+                    f"❌ **Gagal membersihkan fail temp/media**\n\n⚠️ `{err_msg}`"
+                ),
+            )
+            return
+        await safe_edit(
+            status_msg,
+            format_cleanup_result_message(result),
+            reply_markup=get_cleanup_result_keyboard(),
+        )
+    finally:
+        _clean_in_progress = False
+
+
+@app.on_message(filters.command("status"))
+async def system_status_handler(client: Client, message: Message):
+    """Show hard disk usage, RAM usage, and leftover temp/media scan (Owner only)."""
+    if not await _require_owner_message(message):
+        return
+    await _handle_system_status(message)
+
+
+@app.on_message(filters.command("clean"))
+async def system_clean_handler(client: Client, message: Message):
+    """Clean leftover temp/media files to free up disk space (Owner only)."""
+    if not await _require_owner_message(message):
+        return
+    args = [arg.lower() for arg in _get_command_args(message)]
+    force = any(a in ("force", "--force", "-f") for a in args)
+    await _handle_system_clean(message, force=force)
+
+
+@app.on_callback_query(filters.regex(r"^sys_"))
+async def system_callback_handler(client: Client, callback_query):
+    """Handle inline quick-action buttons on /status and /clean messages (Owner only)."""
+    global _clean_in_progress
+    if not await _require_owner_callback(callback_query):
+        return
+
+    action = callback_query.data
+    msg = getattr(callback_query, "message", None)
+    if msg is None:
+        await callback_query.answer("⚠️ Mesej asal tidak dijumpai.", show_alert=True)
+        return
+
+    if action == "sys_status_refresh":
+        await callback_query.answer("🔄 Menyemak status sistem...")
+        try:
+            snapshot = await asyncio.to_thread(collect_system_status)
+            await safe_edit(
+                msg,
+                format_system_status_message(snapshot),
+                reply_markup=get_system_status_keyboard(snapshot),
+            )
+        except Exception as exc:
+            err_msg = _safe_inline_code(str(exc) or type(exc).__name__)
+            await safe_edit(
+                msg,
+                truncate_telegram_text(
+                    f"❌ **Gagal memeriksa status sistem**\n\n⚠️ `{err_msg}`"
+                ),
+            )
+
+    elif action == "sys_clean":
+        if _clean_in_progress:
+            await callback_query.answer(
+                "⏳ Pembersihan sedang berjalan. Sila tunggu.", show_alert=True
+            )
+            return
+        # Claim guard synchronously before the first await so double-clicks cannot race
+        _clean_in_progress = True
+        try:
+            await callback_query.answer("🧹 Membersihkan sisa temp/media...")
+            await safe_edit(msg, "🧹 **Mengimbas & membersihkan sisa fail temp/media...**")
+            result = await asyncio.to_thread(clean_leftover_temp_media, force=False)
+            await safe_edit(
+                msg,
+                format_cleanup_result_message(result),
+                reply_markup=get_cleanup_result_keyboard(),
+            )
+        except Exception as exc:
+            err_msg = _safe_inline_code(str(exc) or type(exc).__name__)
+            await safe_edit(
+                msg,
+                truncate_telegram_text(
+                    f"❌ **Gagal membersihkan fail temp/media**\n\n⚠️ `{err_msg}`"
+                ),
+            )
+        finally:
+            _clean_in_progress = False
 
     else:
         await callback_query.answer("Tindakan tidak dikenali.", show_alert=True)
@@ -2913,7 +3228,7 @@ async def upload_single_media_for_group(client: Client, user_client: Client, tar
         if file_size > MEMORY_THRESHOLD:
             # Use temporary file for large media
             suffix = os.path.splitext(file_name)[1] or ".tmp"
-            temp_fd, temp_file_path = tempfile.mkstemp(suffix=suffix)
+            temp_fd, temp_file_path = tempfile.mkstemp(prefix="tg_media_", suffix=suffix)
             os.close(temp_fd)
             await user_client.download_media(target_msg, file_name=temp_file_path)
             media_source = temp_file_path
