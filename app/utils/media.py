@@ -26,6 +26,9 @@ MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
 # Regex pattern to match /skip as an isolated token / command
 SKIP_PATTERN = re.compile(r"(?<!\S)/skip(?!\S)", re.IGNORECASE)
 
+# Regex pattern to match /single as an isolated token / command
+SINGLE_PATTERN = re.compile(r"(?<!\S)/single(?!\S)", re.IGNORECASE)
+
 # ---------------------------------------------------------------------------
 # Max file size (Telegram upload limit via raw API)
 # ---------------------------------------------------------------------------

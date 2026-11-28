@@ -170,7 +170,9 @@ def _start_job_from_caption_state(
                 enable_caption=enable_caption,
                 exclude_words=exclude_words,
                 url=state.get("url"),
+                urls=state.get("urls"),
                 skip_non_videos=state.get("skip_non_videos", False),
+                send_single=state.get("send_single", False),
                 slot_sid=slot_sid,
             )
         )
@@ -824,10 +826,11 @@ def build_command_guide() -> str:
         "• `/checkgroup` — Semak info debug & simpan cache peer Backup Group ke pangkalan data\n"
         "• `/promote` — Lantik ahli sebagai admin penuh dalam Backup Group (reply mesej, `/promote @username`, atau `/promote <user_id>`)\n\n"
         "**🎬 Modifier Muat Turun (Hantar Bersama Link / Caption)**\n"
-        "• `/skip` — Tambah `/skip` bersama link (Telegram, Direct, MediaFire, TeraBox, Magnet/URL Torrent) atau caption fail `.torrent` untuk muat turun **video sahaja**\n\n"
+        "• `/skip` — Tambah `/skip` bersama link (Telegram, Direct, MediaFire, TeraBox, Magnet/URL Torrent) atau caption fail `.torrent` untuk muat turun **video sahaja**\n"
+        "• `/single` — Tambah `/single` bersama berbilang Direct Link (atau arkib Direct) untuk menghantar setiap media sebagai mesej berasingan (bukan album)\n\n"
         "**📥 Link & Fail Disokong (Private Chat)**\n"
         "• **Telegram** — Link mesej private (`t.me/c/...`) & public (`t.me/username/...`), sehingga 50 link/mesej + ekstrak arkib `.zip`/`.rar`\n"
-        "• **Direct Link** — Pautan muat turun terus HTTP/HTTPS _(guna WARP jika ON)_\n"
+        "• **Direct Link** — Pautan muat turun terus HTTP/HTTPS, sehingga 50 link/mesej (album secara lalai atau `/single`, pilihan caption sekali untuk semua video) _(guna WARP jika ON)_\n"
         "• **MediaFire** — Pautan fail MediaFire + ekstrak `.zip`/`.rar` _(guna WARP jika ON)_\n"
         "• **Torrent** — Link `magnet:`, URL `.torrent`, atau fail `.torrent` _(guna WARP jika ON; boleh hantar gambar semasa prompt caption sebagai thumbnail khas untuk torrent 1 video)_\n"
         "• **TeraBox** — Pautan kongsi fail & folder TeraBox\n"

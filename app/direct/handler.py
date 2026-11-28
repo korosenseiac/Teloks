@@ -12,7 +12,8 @@ import random
 import re
 import shutil
 import tempfile
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode
@@ -59,6 +60,7 @@ from app.utils.media import (
     is_media,
     MEDIA_EXTS,
     SKIP_PATTERN,
+    SINGLE_PATTERN,
 )
 from app.direct.client import DirectLinkClient
 from app.direct.streamer import DirectLinkStreamer
@@ -100,6 +102,56 @@ DIRECT_LINK_PATTERN = re.compile(
     r"[^\s<>\"']+",
     re.IGNORECASE
 )
+
+MAX_DIRECT_LINKS_PER_MESSAGE = 50
+
+
+def _clean_direct_url(raw: str) -> str:
+    """Strip whitespace, trailing prose punctuation, and unbalanced closing brackets."""
+    url = (raw or "").strip()
+    while url:
+        if url[-1] in ".,;:'\"!?\\":
+            url = url[:-1]
+            continue
+        if url[-1] == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+            continue
+        if url[-1] == "]" and url.count("]") > url.count("["):
+            url = url[:-1]
+            continue
+        if url[-1] == "}" and url.count("}") > url.count("{"):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def _is_excluded_direct_url(url: str) -> bool:
+    """Return True if *url* belongs to a domain handled by another pipeline."""
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return True
+    if not host:
+        return True
+    if host.startswith("www."):
+        host = host[4:]
+    return any(host == dom or host.endswith("." + dom) for dom in EXCLUSIVE_DOMAINS)
+
+
+def extract_direct_urls(text: str) -> List[str]:
+    """Extract all unique, valid direct HTTP/HTTPS URLs from *text* preserving order."""
+    if not text:
+        return []
+    seen: set = set()
+    urls: List[str] = []
+    for raw in DIRECT_LINK_PATTERN.findall(text):
+        cleaned = _clean_direct_url(raw)
+        if not cleaned or cleaned in seen or _is_excluded_direct_url(cleaned):
+            continue
+        seen.add(cleaned)
+        urls.append(cleaned)
+    return urls
 
 # ---------------------------------------------------------------------------
 # Tracking
@@ -572,7 +624,7 @@ async def _upload_file_to_backup(
                 await asyncio.sleep(wait + 1)
         else:
             print(f"[DirectLink] SendMedia failed after retries: {file_name}")
-            return None
+            return None, is_sent_to_bot
 
         # Extract message_id
         msg_id = _extract_msg_id(updates)
@@ -785,28 +837,26 @@ async def _deliver_to_user_multi(
     status_msg: Message,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
-) -> None:
+    send_single: bool = False,
+    finalize_status: bool = True,
+) -> Tuple[int, int]:
     """
     Deliver all uploaded backup-group files to the user.
-    Photos are sent as album(s) first, then videos as album(s).
+
+    When ``send_single`` is False (default), photos are sent as album(s) first,
+    then videos as album(s), then other files individually.
+    When ``send_single`` is True, every file is sent as an individual message
+    in original order (never grouped into an album).
     Includes a safety-net pass for any missed deliveries.
+    Returns ``(sent_count, total_to_send)``.
     """
+    if not uploaded:
+        return 0, 0
+
     await safe_edit(status_msg, "⬆️ Menghantar ke anda…")
 
     delivered_mids: set = set()
 
-    photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
-    videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
-    others = [(mid, k, n, s) for mid, k, n, s in uploaded
-              if k not in ("photo", "video")]
-
-    # Send: photos album first
-    await _send_album_to_user(bot, user_id, photos, delivered_mids, enable_caption=False)
-
-    # Send: videos album next
-    await _send_album_to_user(bot, user_id, videos, delivered_mids, enable_caption=enable_caption, exclude_words=exclude_words)
-
-    # Send: anything else individually
     async def _send_single_item(mid: int, name: str = "", kind: str = "") -> bool:
         cap = generate_video_caption(name, exclude_words) if (enable_caption and kind == "video") else None
         r = await _safe_send(
@@ -823,9 +873,27 @@ async def _deliver_to_user_multi(
             return True
         return False
 
-    for mid, k, n, s in others:
-        await _send_single_item(mid, n, k)
-        await asyncio.sleep(0.5)
+    if send_single:
+        for idx_item, (mid, k, n, s) in enumerate(uploaded):
+            await _send_single_item(mid, n, k)
+            if idx_item + 1 < len(uploaded):
+                await asyncio.sleep(0.5)
+    else:
+        photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
+        videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
+        others = [(mid, k, n, s) for mid, k, n, s in uploaded
+                  if k not in ("photo", "video")]
+
+        # Send: photos album first
+        await _send_album_to_user(bot, user_id, photos, delivered_mids, enable_caption=False)
+
+        # Send: videos album next
+        await _send_album_to_user(bot, user_id, videos, delivered_mids, enable_caption=enable_caption, exclude_words=exclude_words)
+
+        # Send: anything else individually
+        for mid, k, n, s in others:
+            await _send_single_item(mid, n, k)
+            await asyncio.sleep(0.5)
 
     # Safety net — resend anything not confirmed delivered
     all_mids = {mid for mid, k, n, s in uploaded}
@@ -848,18 +916,21 @@ async def _deliver_to_user_multi(
     total_to_send = len(uploaded)
     sent_count = len(delivered_mids)
 
-    if sent_count < total_to_send:
-        try:
-            await safe_edit(status_msg, 
-                f"⚠️ Selesai! {sent_count}/{total_to_send} fail berjaya dihantar."
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+    if finalize_status:
+        if sent_count < total_to_send:
+            try:
+                await safe_edit(status_msg, 
+                    f"⚠️ Selesai! {sent_count}/{total_to_send} fail berjaya dihantar."
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+
+    return sent_count, total_to_send
 
 
 async def _send_to_user(
@@ -990,11 +1061,17 @@ async def _handle_archive(
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
     status_markup=None,
-) -> None:
-    """Download archive, extract media ONE AT A TIME, upload each, send albums to user.
+    send_single: bool = False,
+    collect_into: Optional[List[Tuple[int, str, str, int]]] = None,
+    finalize_status: bool = True,
+) -> int:
+    """Download archive, extract media ONE AT A TIME, upload each, and deliver to user.
 
     ``status_markup`` is the job's keyboard (its 🚫 Batal button); it is kept on
     every progress edit so the running archive job stays cancellable.
+    When ``collect_into`` is provided, uploaded tuples are appended to it instead
+    of delivering immediately (used by multi-link album mode).
+    Returns the number of items collected or delivered.
     """
     import gc
     import time as _time
@@ -1029,8 +1106,9 @@ async def _handle_archive(
 
         # Check for cancellation after download
         if is_cancelled(user_id):
-            await safe_edit(status_msg, "🚫 **Proses dibatalkan!**\n\n💾 Folder sementara sedang dibersihkan...")
-            return
+            if finalize_status:
+                await safe_edit(status_msg, "🚫 **Proses dibatalkan!**\n\n💾 Folder sementara sedang dibersihkan...")
+            return 0
 
         # ----- Phase 2: Count media files (metadata only, no extraction) -----
         await safe_edit(status_msg, "📂 Mengimbas fail media dalam arkib…")
@@ -1041,9 +1119,10 @@ async def _handle_archive(
         )
 
         if total_files == 0:
-            msg = "❌ Tiada fail video dijumpai dalam arkib." if skip_non_videos else "❌ Tiada fail media (foto/video) dijumpai dalam arkib."
-            await safe_edit(status_msg, msg)
-            return
+            if finalize_status:
+                msg = "❌ Tiada fail video dijumpai dalam arkib." if skip_non_videos else "❌ Tiada fail media (foto/video) dijumpai dalam arkib."
+                await safe_edit(status_msg, msg)
+            return 0
 
         extract_dir = os.path.join(temp_dir, "extracted")
         os.makedirs(extract_dir, exist_ok=True)
@@ -1201,8 +1280,9 @@ async def _handle_archive(
             idx += 1
 
             if is_cancelled(user_id):
-                await safe_edit(status_msg, "🚫 **Proses dibatalkan!**\n\n💾 Folder sementara sedang dibersihkan...")
-                return
+                if finalize_status:
+                    await safe_edit(status_msg, "🚫 **Proses dibatalkan!**\n\n💾 Folder sementara sedang dibersihkan...")
+                return 0
 
             if mf["kind"] == "photo":
                 _photo_batch.append(mf)
@@ -1313,11 +1393,25 @@ async def _handle_archive(
             pass
 
         if not uploaded:
-            await safe_edit(status_msg, "❌ Semua fail gagal dimuat naik.")
-            return
+            if finalize_status:
+                await safe_edit(status_msg, "❌ Semua fail gagal dimuat naik.")
+            return 0
 
-        await _deliver_to_user_multi(bot, user_id, uploaded, status_msg)
-        await _deliver_to_user_multi(bot, user_id, uploaded, status_msg, enable_caption=enable_caption, exclude_words=exclude_words)
+        if collect_into is not None:
+            collect_into.extend(uploaded)
+            return len(uploaded)
+
+        sent_count, _ = await _deliver_to_user_multi(
+            bot,
+            user_id,
+            uploaded,
+            status_msg,
+            enable_caption=enable_caption,
+            exclude_words=exclude_words,
+            send_single=send_single,
+            finalize_status=finalize_status,
+        )
+        return sent_count
 
     finally:
         try:
@@ -1376,15 +1470,23 @@ async def direct_link_handler(bot: Client, message: Message) -> None:
         )
         return
 
-    # Extract URL from message
+    # Extract URL(s) and inline modifiers from message
     message_text = message.text or message.caption or ""
     skip_non_videos = bool(SKIP_PATTERN.search(message_text))
-    match = DIRECT_LINK_PATTERN.search(message_text)
-    if not match:
+    send_single = bool(SINGLE_PATTERN.search(message_text))
+    urls = extract_direct_urls(message_text)
+    if not urls:
         await message.reply_text("❌ Tidak dapat mengesan URL yang sah.")
         return
 
-    url = match.group(0).strip()
+    if len(urls) > MAX_DIRECT_LINKS_PER_MESSAGE:
+        await message.reply_text(
+            f"❌ **Terlalu banyak pautan!**\n\n"
+            f"Pautan dihantar: {len(urls)}\n"
+            f"Maksimum: {MAX_DIRECT_LINKS_PER_MESSAGE} pautan per mesej.\n\n"
+            f"Sila kurangkan jumlah pautan dan cuba lagi."
+        )
+        return
 
     # Reserve a job slot *before* asking about captions: the prompt itself is a
     # pending job, so spamming links can never start more jobs than allowed.
@@ -1393,11 +1495,26 @@ async def direct_link_handler(bot: Client, message: Message) -> None:
         await message.reply_text(process_limit_message())
         return
 
-    # Prompt user for caption setting
+    # Prompt user ONCE for caption setting (applied to all videos in this job)
+    mode_label = "Mesej Berasingan (/single)" if send_single else "Album"
+    if len(urls) > 1:
+        prompt_text = (
+            f"🎬 **Tetapan Caption Video** (🔗 {len(urls)} pautan)\n"
+            f"📦 Mod penghantaran: **{mode_label}**\n\n"
+            "Adakah anda mahu meletakkan nama fail sebagai caption pada semua video?\n\n"
+            "💡 *Pilihan ini hanya dipilih sekali dan akan digunakan untuk semua video daripada pautan yang dihantar "
+            "(format fail seperti .mkv/.mp4 akan dibuang secara automatik).*"
+        )
+    else:
+        single_note = f"\n📦 Mod penghantaran: **{mode_label}**\n" if send_single else "\n"
+        prompt_text = (
+            f"🎬 **Tetapan Caption Video**{single_note}\n"
+            "Adakah anda mahu meletakkan nama fail sebagai caption pada video?\n\n"
+            "💡 *Jika Ya, nama fail akan dijadikan caption (format fail seperti .mkv/.mp4 akan dibuang secara automatik).* "
+        )
+
     status_msg = await message.reply_text(
-        "🎬 **Tetapan Caption Video**\n\n"
-        "Adakah anda mahu meletakkan nama fail sebagai caption pada video?\n\n"
-        "💡 *Jika Ya, nama fail akan dijadikan caption (format fail seperti .mkv/.mp4 akan dibuang secara automatik).* ",
+        prompt_text,
         reply_markup=get_caption_choice_keyboard(slot.sid),
     )
     slot.status_msg = status_msg
@@ -1407,10 +1524,46 @@ async def direct_link_handler(bot: Client, message: Message) -> None:
         flow_type="direct",
         message=message,
         status_msg=status_msg,
-        url=url,
+        url=urls[0],
+        urls=urls,
         skip_non_videos=skip_non_videos,
+        send_single=send_single,
         sid=slot.sid,
     )
+
+
+async def _load_custom_thumb_from_message(
+    bot: Client,
+    message: Message,
+    status_msg: Message,
+) -> Optional[bytes]:
+    """Load and resize a user-provided custom thumbnail attached to *message*."""
+    custom_thumb_source = None
+    doc = getattr(message, "document", None)
+    if doc and getattr(doc, "mime_type", None) and doc.mime_type.startswith("image/"):
+        custom_thumb_source = "document"
+    elif getattr(message, "photo", None):
+        custom_thumb_source = "photo"
+
+    if not custom_thumb_source:
+        return None
+
+    try:
+        await safe_edit(status_msg, "🖼 Menyediakan gambar kecil (thumbnail)...")
+        if custom_thumb_source == "document":
+            custom_thumb_path = await message.download()
+        else:
+            custom_thumb_path = await bot.download_media(message.photo.file_id)
+        if custom_thumb_path:
+            with open(custom_thumb_path, "rb") as f:
+                raw = f.read()
+            os.remove(custom_thumb_path)
+            resized = _resize_thumb_high_quality(raw)
+            print(f"[DirectLink] Custom thumbnail loaded ({custom_thumb_source}): {len(resized)} bytes")
+            return resized
+    except Exception as e:
+        print(f"[DirectLink] Failed to download custom thumbnail: {e}")
+    return None
 
 
 async def process_direct_download(
@@ -1419,14 +1572,23 @@ async def process_direct_download(
     message: Message,
     status_msg: Message,
     url: Optional[str] = None,
+    urls: Optional[List[str]] = None,
     skip_non_videos: bool = False,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
+    send_single: bool = False,
     slot_sid: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
     """
-    Execute direct HTTP/HTTPS link download and upload to Telegram.
+    Execute direct HTTP/HTTPS link download(s) and upload to Telegram.
+
+    Supports both single URL and multi-URL batches:
+    - Multi-URL default: uploads all links and delivers media as album(s).
+    - Multi-URL with ``send_single=True`` (/single): delivers each file as an
+      individual message in order without grouping into an album.
+    - ``enable_caption`` / ``exclude_words`` (chosen once at the prompt) apply
+      to every video across all links.
     """
     from app.bot.main import (
         begin_process, get_process_slot, has_free_slot, is_cancelled,
@@ -1434,9 +1596,24 @@ async def process_direct_download(
     )
     
     user_id = user_id or message.from_user.id
-    if not url:
-        url = kwargs.get("links") or kwargs.get("url")
-    if not url:
+
+    resolved_urls: List[str] = []
+    if urls:
+        resolved_urls = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
+    elif url:
+        resolved_urls = [url.strip()] if isinstance(url, str) and url.strip() else []
+    else:
+        extra = kwargs.get("links") or kwargs.get("url")
+        if isinstance(extra, (list, tuple)):
+            resolved_urls = [u.strip() for u in extra if isinstance(u, str) and u.strip()]
+        elif isinstance(extra, str) and extra.strip():
+            resolved_urls = [extra.strip()]
+
+    if not resolved_urls:
+        if slot_sid:
+            reserved_slot = get_process_slot(slot_sid)
+            if reserved_slot is not None and not reserved_slot.started:
+                release_process(reserved_slot)
         await safe_edit(status_msg, "❌ URL tidak sah.")
         return
 
@@ -1447,6 +1624,10 @@ async def process_direct_download(
 
     user_client = await manager.get_client(user_id)
     if not user_client:
+        if slot_sid:
+            reserved_slot = get_process_slot(slot_sid)
+            if reserved_slot is not None and not reserved_slot.started:
+                release_process(reserved_slot)
         await safe_edit(status_msg, "❌ Sesi tidak sah. Sila login semula.")
         return
 
@@ -1466,6 +1647,7 @@ async def process_direct_download(
     # One HTTP client per job: closing it when this job ends must never knock
     # out the session of a second job running for the same user.
     direct_client = DirectLinkClient()
+    cancel_kb = process_cancel_keyboard(slot.sid)
 
     # Reuse the caption-prompt message as the progress message (it already
     # carries this job's 🚫 Batal button).
@@ -1473,357 +1655,667 @@ async def process_direct_download(
         status_msg = await message.reply_text("🔄 Sedang Diproses..")
     await safe_edit(
         status_msg, "🔄 Sedang Diproses..",
-        reply_markup=process_cancel_keyboard(slot.sid),
+        reply_markup=cancel_kb,
     )
     slot.status_msg = status_msg
 
     try:
-        # Resolve URL metadata
-        await safe_edit(status_msg, "🔍 Mengekstrak metadata URL...")
-        try:
-            metadata = await direct_client.resolve(url)
-        except WarpProxyError as e:
-            await safe_edit(status_msg, f"❌ {e}")
-            return
-        except Exception as e:
-            await safe_edit(status_msg, f"❌ Tidak dapat mengakses URL: {e}")
-            return
-
-        file_size = metadata.get("size", 0)
-        file_name = metadata.get("filename", "unknown_file")
-        final_url = metadata.get("url", url)
-
-        # Check file size limit
         is_premium = getattr(message.from_user, "is_premium", False) or False
         size_limit = MAX_FILE_SIZE_PREMIUM if is_premium else MAX_FILE_SIZE
-        
-        is_arch = is_archive(file_name)
-        is_video = _ext(file_name) in VIDEO_EXTS
-
-        # If /skip is used, skip all files except videos and archives containing videos
-        if skip_non_videos and not is_arch and not is_video:
-            await safe_edit(status_msg, "❌ Fail ini bukannya video. Melangkau (skip).")
-            return
-
         hard_limit = 10 * 1024 * 1024 * 1024  # 10 GB limit for archives
 
-        # Allow videos and archives to exceed standard limit during initial download
-        # (videos will be split into parts if > size_limit)
-        if file_size > size_limit and not is_arch and not is_video:
-            limit_gb = size_limit / (1024 * 1024 * 1024)
-            actual_gb = file_size / (1024 * 1024 * 1024)
-            user_type = "Premium" if is_premium else "Biasa"
-            msg = (
-                f"❌ **Fail terlalu besar!**\n\n"
-                f"Had Maksimum: {limit_gb:.1f} GB\n"
-                f"Fail ini: {actual_gb:.2f} GB\n"
-                f"(User {user_type})"
-            )
-            await safe_edit(status_msg, msg)
-            return
-
-        if file_size > hard_limit and is_arch:
-            limit_gb = hard_limit / (1024 * 1024 * 1024)
-            actual_gb = file_size / (1024 * 1024 * 1024)
-            msg = (
-                f"❌ **Fail terlalu besar!**\n\n"
-                f"Had Maksimum: {limit_gb:.1f} GB\n"
-                f"Fail ini: {actual_gb:.2f} GB\n"
-                f"(Saiz arkib melebihi had sistem 10GB)"
-            )
-            await safe_edit(status_msg, msg)
-            return
-
-        # Get backup group peer
+        # Get backup group peer once for the whole job
         try:
             backup_peer = await _get_backup_group_peer()
         except Exception as e:
             await safe_edit(status_msg, f"❌ Gagal mendapat backup group: {e}")
             return
 
-        # Check if file is an archive
-        if is_archive(file_name):
-            await _handle_archive(
-                bot, direct_client, backup_peer, message, status_msg,
-                user_id, final_url, file_name, file_size,
-                skip_non_videos=skip_non_videos,
-                is_premium=is_premium,
-                enable_caption=enable_caption,
-                exclude_words=exclude_words,
-                status_markup=process_cancel_keyboard(slot.sid),
-            )
-            return
+        # Load user-provided custom thumbnail once if present
+        custom_thumb_raw = await _load_custom_thumb_from_message(bot, message, status_msg)
 
-        # Create progress tracker
-        tracker = ProgressTracker(
-            status_msg, file_name, file_size,
-            reply_markup=process_cancel_keyboard(slot.sid),
-        )
-        tracker.start()
+        # ------------------------------------------------------------------
+        # Single-link flow (preserves exact existing UX & messages)
+        # ------------------------------------------------------------------
+        if len(resolved_urls) == 1:
+            single_url = resolved_urls[0]
 
-        # Check if file is a video
-        thumb_raw = None
-        video_meta: Optional[Dict[str, int]] = None
-        temp_video_path = None
-
-        # Load user-provided custom thumbnail if present
-        # Prefer document (full quality) over photo (Telegram-compressed)
-        custom_thumb_source = None
-        if message.document and message.document.mime_type and message.document.mime_type.startswith("image/"):
-            custom_thumb_source = "document"
-        elif message.photo:
-            custom_thumb_source = "photo"
-
-        if custom_thumb_source:
+            await safe_edit(status_msg, "🔍 Mengekstrak metadata URL...")
             try:
-                await safe_edit(status_msg, "🖼 Menyediakan gambar kecil (thumbnail)...")
-                if custom_thumb_source == "document":
-                    # Document = full quality, no Telegram compression
-                    custom_thumb_path = await message.download()
-                else:
-                    # Photo = download the largest available size
-                    custom_thumb_path = await bot.download_media(message.photo.file_id)
-                if custom_thumb_path:
-                    with open(custom_thumb_path, "rb") as f:
-                        thumb_raw = f.read()
-                    os.remove(custom_thumb_path)
-                    # Resize to 320px with high JPEG quality
-                    thumb_raw = _resize_thumb_high_quality(thumb_raw)
-                    print(f"[DirectLink] Custom thumbnail loaded ({custom_thumb_source}): {len(thumb_raw)} bytes")
+                metadata = await direct_client.resolve(single_url)
+            except WarpProxyError as e:
+                await safe_edit(status_msg, f"❌ {e}")
+                return
             except Exception as e:
-                print(f"[DirectLink] Failed to download custom thumbnail: {e}")
+                await safe_edit(status_msg, f"❌ Tidak dapat mengakses URL: {e}")
+                return
 
-        if is_video:
-            # For videos: download to temp first (needed for ffprobe + thumbnail),
-            # then upload from the local temp file.
-            # Tracker is already started — we pass add_downloaded so the
-            # download bar updates in real-time during the network fetch.
-            try:
-                temp_video_path = await _download_video_to_temp(
-                    direct_client, final_url, file_name, file_size,
+            file_size = metadata.get("size", 0)
+            file_name = metadata.get("filename", "unknown_file")
+            final_url = metadata.get("url", single_url)
+
+            is_arch = is_archive(file_name)
+            is_video = _ext(file_name) in VIDEO_EXTS
+
+            if skip_non_videos and not is_arch and not is_video:
+                await safe_edit(status_msg, "❌ Fail ini bukannya video. Melangkau (skip).")
+                return
+
+            if file_size > size_limit and not is_arch and not is_video:
+                limit_gb = size_limit / (1024 * 1024 * 1024)
+                actual_gb = file_size / (1024 * 1024 * 1024)
+                user_type = "Premium" if is_premium else "Biasa"
+                msg = (
+                    f"❌ **Fail terlalu besar!**\n\n"
+                    f"Had Maksimum: {limit_gb:.1f} GB\n"
+                    f"Fail ini: {actual_gb:.2f} GB\n"
+                    f"(User {user_type})"
+                )
+                await safe_edit(status_msg, msg)
+                return
+
+            if file_size > hard_limit and is_arch:
+                limit_gb = hard_limit / (1024 * 1024 * 1024)
+                actual_gb = file_size / (1024 * 1024 * 1024)
+                msg = (
+                    f"❌ **Fail terlalu besar!**\n\n"
+                    f"Had Maksimum: {limit_gb:.1f} GB\n"
+                    f"Fail ini: {actual_gb:.2f} GB\n"
+                    f"(Saiz arkib melebihi had sistem 10GB)"
+                )
+                await safe_edit(status_msg, msg)
+                return
+
+            if is_arch:
+                await _handle_archive(
+                    bot, direct_client, backup_peer, message, status_msg,
+                    user_id, final_url, file_name, file_size,
+                    skip_non_videos=skip_non_videos,
+                    is_premium=is_premium,
+                    enable_caption=enable_caption,
+                    exclude_words=exclude_words,
+                    status_markup=cancel_kb,
+                    send_single=send_single,
+                )
+                return
+
+            tracker = ProgressTracker(
+                status_msg, file_name, file_size,
+                reply_markup=cancel_kb,
+            )
+            tracker.start()
+
+            thumb_raw = custom_thumb_raw
+            video_meta: Optional[Dict[str, int]] = None
+            temp_video_path = None
+
+            if is_video:
+                try:
+                    temp_video_path = await _download_video_to_temp(
+                        direct_client, final_url, file_name, file_size,
+                        on_download_chunk=tracker.add_downloaded,
+                    )
+
+                    if is_convertible(file_name):
+                        _conv = await convert_mkv_to_mp4(
+                            temp_video_path, file_name,
+                            status_cb=lambda t: safe_edit(status_msg, t),
+                        )
+                        if _conv.converted:
+                            temp_video_path = _conv.path
+                            file_name = _conv.name
+                            file_size = _conv.size
+
+                    video_meta = await _get_video_metadata(temp_video_path)
+                    print(f"[DirectLink] Video metadata: {video_meta}")
+
+                    actual_video_size = os.path.getsize(temp_video_path)
+
+                    if actual_video_size > size_limit:
+                        import math
+                        target_part_size = int(size_limit * 0.95)
+                        num_parts = math.ceil(actual_video_size / target_part_size)
+                        total_duration = video_meta.get("duration", 0)
+                        part_duration = total_duration / num_parts if total_duration > 0 else 3600
+
+                        await tracker.stop()
+                        await safe_edit(
+                            status_msg,
+                            f"✂️ Fail video melebihi had ({actual_video_size / (1024**3):.2f} GB > {size_limit / (1024**3):.1f} GB).\n"
+                            f"Memotong video kepada {num_parts} bahagian…"
+                        )
+
+                        split_dir = tempfile.mkdtemp(prefix="direct_split_")
+                        base_name, ext_str = os.path.splitext(file_name)
+                        delivered_count = 0
+
+                        try:
+                            for i in range(num_parts):
+                                if is_cancelled(user_id):
+                                    raise asyncio.CancelledError()
+
+                                part_num = i + 1
+                                part_filename = f"{base_name} (Part {part_num}){ext_str}"
+                                part_path = os.path.join(split_dir, part_filename)
+
+                                start_sec = i * part_duration
+                                dur_sec = part_duration if part_num < num_parts else (total_duration - start_sec)
+                                if dur_sec <= 0:
+                                    dur_sec = part_duration
+
+                                await safe_edit(
+                                    status_msg,
+                                    f"✂️ Memotong Bahagian {part_num}/{num_parts}: `{part_filename}`…"
+                                )
+
+                                ok = await _split_video_part(temp_video_path, start_sec, dur_sec, part_path)
+                                if not ok:
+                                    raise Exception(f"Gagal memotong bahagian {part_num}")
+
+                                part_size = os.path.getsize(part_path)
+
+                                if part_num == 1 and custom_thumb_raw:
+                                    part_thumb = custom_thumb_raw
+                                else:
+                                    part_thumb = await _generate_video_thumb(part_path, int(dur_sec))
+
+                                part_meta = await _get_video_metadata(part_path)
+
+                                part_tracker = ProgressTracker(
+                                    status_msg, part_filename, part_size,
+                                    reply_markup=cancel_kb,
+                                )
+                                part_tracker.start()
+
+                                part_streamer = FileStreamer(part_path, part_filename)
+
+                                part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
+
+                                msg_id, is_sent_to_bot = await _upload_file_to_backup(
+                                    bot, user_client, backup_peer, part_streamer, part_filename, part_size,
+                                    tracker=part_tracker,
+                                    thumb_raw=part_thumb,
+                                    video_meta=part_meta,
+                                    caption=part_caption,
+                                )
+
+                                if hasattr(part_streamer, "close"):
+                                    await part_streamer.close()
+
+                                if not msg_id:
+                                    await part_tracker.stop(f"❌ Gagal memuat naik bahagian {part_num}.")
+                                    return
+
+                                await part_tracker.stop(f"⬆️ Menghantar bahagian {part_num}/{num_parts}…")
+                                delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=part_caption)
+
+                                if delivered:
+                                    delivered_count += 1
+                                    try:
+                                        channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
+                                        link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
+                                        await log_forward(
+                                            message.from_user.username or "Unknown",
+                                            msg_id,
+                                            part_size,
+                                            f"DirectLink/{part_filename}",
+                                            link
+                                        )
+                                    except Exception as e:
+                                        print(f"[DirectLink] Part logging error: {e}")
+
+                                if os.path.exists(part_path):
+                                    try:
+                                        os.remove(part_path)
+                                    except Exception:
+                                        pass
+
+                            if delivered_count == num_parts:
+                                try:
+                                    await status_msg.delete()
+                                except Exception:
+                                    pass
+                            else:
+                                await safe_edit(status_msg, f"⚠️ Selesai! {delivered_count}/{num_parts} bahagian berjaya dihantar.")
+                            return
+                        finally:
+                            if os.path.exists(split_dir):
+                                shutil.rmtree(split_dir, ignore_errors=True)
+                    else:
+                        duration = video_meta.get("duration", 0)
+                        if not thumb_raw:
+                            thumb_raw = await _generate_video_thumb(temp_video_path, duration)
+                            if thumb_raw:
+                                print(f"[DirectLink] Thumbnail generated: {len(thumb_raw)} bytes")
+                        else:
+                            print("[DirectLink] Skipping thumbnail generation, using custom thumbnail.")
+
+                        streamer = FileStreamer(temp_video_path, file_name)
+                except WarpProxyError:
+                    raise
+                except Exception as e:
+                    print(f"[DirectLink] Video processing error: {e}")
+                    await tracker.stop(f"❌ Ralat pemprosesan video: {e}")
+                    if temp_video_path and os.path.exists(temp_video_path):
+                        os.remove(temp_video_path)
+                    return
+            else:
+                streamer = DirectLinkStreamer(
+                    direct_client,
+                    final_url,
+                    file_size,
+                    file_name,
                     on_download_chunk=tracker.add_downloaded,
                 )
 
-                # Remux MKV → MP4 (stream copy, no quality loss) BEFORE probing,
-                # thumbnailing or splitting, so every downstream step — and the
-                # delivered Telegram video (mp4 = inline playable) — uses the MP4.
-                if is_convertible(file_name):
-                    _conv = await convert_mkv_to_mp4(
-                        temp_video_path, file_name,
-                        status_cb=lambda t: safe_edit(status_msg, t),
+            video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
+
+            try:
+                msg_id, is_sent_to_bot = await _upload_file_to_backup(
+                    bot, user_client, backup_peer, streamer, file_name, file_size,
+                    tracker=tracker,
+                    thumb_raw=thumb_raw,
+                    video_meta=video_meta,
+                    caption=video_caption,
+                )
+            finally:
+                if hasattr(streamer, "close"):
+                    await streamer.close()
+
+            if temp_video_path and os.path.exists(temp_video_path):
+                try:
+                    os.remove(temp_video_path)
+                except Exception as e:
+                    print(f"[DirectLink] Cleanup error: {e}")
+                temp_video_path = None
+
+            if not msg_id:
+                await tracker.stop("❌ Gagal memuat naik ke grup sandaran.")
+                return
+
+            await tracker.stop("⬆️ Menghantar ke anda…")
+            delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=video_caption)
+
+            if delivered:
+                try:
+                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
+                    link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
+                    await log_forward(
+                        message.from_user.username or "Unknown",
+                        msg_id,
+                        file_size,
+                        f"DirectLink/{file_name}",
+                        link
                     )
-                    if _conv.converted:
-                        temp_video_path = _conv.path
-                        file_name = _conv.name
-                        # _upload_file_to_backup() must get the REAL byte count:
-                        # upload_stream() aborts when the size it was given does
-                        # not match the data it reads from disk.
-                        file_size = _conv.size
+                except Exception as e:
+                    print(f"[DirectLink] Logging error: {e}")
 
-                # Extract metadata with ffprobe
-                video_meta = await _get_video_metadata(temp_video_path)
-                print(f"[DirectLink] Video metadata: {video_meta}")
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            else:
+                await safe_edit(status_msg, "⚠️ Selesai! Fail telah dimuat naik ke grup sandaran tetapi gagal dihantar.")
+            return
 
-                actual_video_size = os.path.getsize(temp_video_path)
+        # ------------------------------------------------------------------
+        # Multi-link flow (album by default, individual messages with /single)
+        # ------------------------------------------------------------------
+        total_links = len(resolved_urls)
+        uploaded_bucket: List[Tuple[int, str, str, int]] = []
+        delivered_count = 0
+        skipped_count = 0
+        errors: List[str] = []
 
-                if actual_video_size > size_limit:
-                    # MULTI-PART SPLITTING FLOW
-                    import math
-                    target_part_size = int(size_limit * 0.95)
-                    num_parts = math.ceil(actual_video_size / target_part_size)
-                    total_duration = video_meta.get("duration", 0)
-                    part_duration = total_duration / num_parts if total_duration > 0 else 3600
+        for link_idx, current_url in enumerate(resolved_urls, 1):
+            if is_cancelled(user_id):
+                raise asyncio.CancelledError()
 
-                    await tracker.stop()
-                    await safe_edit(
-                        status_msg,
-                        f"✂️ Fail video melebihi had ({actual_video_size / (1024**3):.2f} GB > {size_limit / (1024**3):.1f} GB).\n"
-                        f"Memotong video kepada {num_parts} bahagian…"
+            await safe_edit(
+                status_msg,
+                f"🔍 [{link_idx}/{total_links}] Mengekstrak metadata URL...",
+                reply_markup=cancel_kb,
+            )
+
+            try:
+                metadata = await direct_client.resolve(current_url)
+            except (asyncio.CancelledError, WarpProxyError):
+                raise
+            except Exception as e:
+                errors.append(f"Pautan {link_idx}: {e}")
+                continue
+
+            file_size = metadata.get("size", 0)
+            file_name = metadata.get("filename", "unknown_file")
+            final_url = metadata.get("url", current_url)
+
+            is_arch = is_archive(file_name)
+            is_video = _ext(file_name) in VIDEO_EXTS
+
+            if skip_non_videos and not is_arch and not is_video:
+                skipped_count += 1
+                continue
+
+            if file_size > size_limit and not is_arch and not is_video:
+                limit_gb = size_limit / (1024 * 1024 * 1024)
+                actual_gb = file_size / (1024 * 1024 * 1024)
+                errors.append(f"Pautan {link_idx} (`{file_name}`): terlalu besar ({actual_gb:.2f} GB > {limit_gb:.1f} GB)")
+                continue
+
+            if file_size > hard_limit and is_arch:
+                actual_gb = file_size / (1024 * 1024 * 1024)
+                errors.append(f"Pautan {link_idx} (`{file_name}`): arkib melebihi 10 GB ({actual_gb:.2f} GB)")
+                continue
+
+            try:
+                if is_arch:
+                    if send_single:
+                        arch_count = await _handle_archive(
+                            bot, direct_client, backup_peer, message, status_msg,
+                            user_id, final_url, file_name, file_size,
+                            skip_non_videos=skip_non_videos,
+                            is_premium=is_premium,
+                            enable_caption=enable_caption,
+                            exclude_words=exclude_words,
+                            status_markup=cancel_kb,
+                            send_single=True,
+                            collect_into=None,
+                            finalize_status=False,
+                        )
+                        if arch_count > 0:
+                            delivered_count += arch_count
+                        else:
+                            errors.append(f"Pautan {link_idx} (`{file_name}`): tiada media berjaya dimuat naik daripada arkib")
+                    else:
+                        arch_count = await _handle_archive(
+                            bot, direct_client, backup_peer, message, status_msg,
+                            user_id, final_url, file_name, file_size,
+                            skip_non_videos=skip_non_videos,
+                            is_premium=is_premium,
+                            enable_caption=enable_caption,
+                            exclude_words=exclude_words,
+                            status_markup=cancel_kb,
+                            send_single=False,
+                            collect_into=uploaded_bucket,
+                            finalize_status=False,
+                        )
+                        if arch_count == 0:
+                            errors.append(f"Pautan {link_idx} (`{file_name}`): tiada media berjaya dimuat naik daripada arkib")
+                    continue
+
+                tracker = ProgressTracker(
+                    status_msg, file_name, file_size,
+                    file_index=link_idx,
+                    file_total=total_links,
+                    reply_markup=cancel_kb,
+                )
+                tracker.start()
+
+                thumb_raw = custom_thumb_raw
+                video_meta = None
+
+                if is_video:
+                    temp_video_path = await _download_video_to_temp(
+                        direct_client, final_url, file_name, file_size,
+                        on_download_chunk=tracker.add_downloaded,
                     )
 
-                    custom_thumb_raw = thumb_raw
-                    split_dir = tempfile.mkdtemp(prefix="direct_split_")
-                    base_name, ext_str = os.path.splitext(file_name)
-                    delivered_count = 0
+                    if is_convertible(file_name):
+                        _conv = await convert_mkv_to_mp4(
+                            temp_video_path, file_name,
+                            status_cb=lambda t: safe_edit(status_msg, t),
+                        )
+                        if _conv.converted:
+                            temp_video_path = _conv.path
+                            file_name = _conv.name
+                            file_size = _conv.size
 
-                    try:
-                        for i in range(num_parts):
-                            if is_cancelled(user_id):
-                                raise asyncio.CancelledError()
+                    video_meta = await _get_video_metadata(temp_video_path)
+                    actual_video_size = os.path.getsize(temp_video_path)
 
-                            part_num = i + 1
-                            part_filename = f"{base_name} (Part {part_num}){ext_str}"
-                            part_path = os.path.join(split_dir, part_filename)
+                    if actual_video_size > size_limit:
+                        import math
+                        target_part_size = int(size_limit * 0.95)
+                        num_parts = math.ceil(actual_video_size / target_part_size)
+                        total_duration = video_meta.get("duration", 0)
+                        part_duration = total_duration / num_parts if total_duration > 0 else 3600
 
-                            start_sec = i * part_duration
-                            dur_sec = part_duration if part_num < num_parts else (total_duration - start_sec)
-                            if dur_sec <= 0:
-                                dur_sec = part_duration
+                        await tracker.stop()
+                        tracker = None
+                        await safe_edit(
+                            status_msg,
+                            f"✂️ [{link_idx}/{total_links}] Fail video melebihi had. Memotong kepada {num_parts} bahagian…",
+                            reply_markup=cancel_kb,
+                        )
 
-                            await safe_edit(
-                                status_msg,
-                                f"✂️ Memotong Bahagian {part_num}/{num_parts}: `{part_filename}`…"
-                            )
+                        split_dir = tempfile.mkdtemp(prefix="direct_split_")
+                        base_name, ext_str = os.path.splitext(file_name)
+                        try:
+                            for i in range(num_parts):
+                                if is_cancelled(user_id):
+                                    raise asyncio.CancelledError()
 
-                            ok = await _split_video_part(temp_video_path, start_sec, dur_sec, part_path)
-                            if not ok:
-                                raise Exception(f"Gagal memotong bahagian {part_num}")
+                                part_num = i + 1
+                                part_filename = f"{base_name} (Part {part_num}){ext_str}"
+                                part_path = os.path.join(split_dir, part_filename)
 
-                            part_size = os.path.getsize(part_path)
+                                start_sec = i * part_duration
+                                dur_sec = part_duration if part_num < num_parts else (total_duration - start_sec)
+                                if dur_sec <= 0:
+                                    dur_sec = part_duration
 
-                            # If user provided a custom thumbnail, use it ONLY for Part 1.
-                            # Subsequent parts (Part 2+) use a snapshot at 10% of that part's clip.
-                            if part_num == 1 and custom_thumb_raw:
-                                part_thumb = custom_thumb_raw
-                            else:
-                                part_thumb = await _generate_video_thumb(part_path, int(dur_sec))
+                                ok = await _split_video_part(temp_video_path, start_sec, dur_sec, part_path)
+                                if not ok:
+                                    errors.append(f"Pautan {link_idx}: gagal memotong bahagian {part_num}")
+                                    continue
 
-                            part_meta = await _get_video_metadata(part_path)
+                                part_size = os.path.getsize(part_path)
+                                if part_num == 1 and custom_thumb_raw:
+                                    part_thumb = custom_thumb_raw
+                                else:
+                                    part_thumb = await _generate_video_thumb(part_path, int(dur_sec))
+                                part_meta = await _get_video_metadata(part_path)
 
-                            part_tracker = ProgressTracker(
-                                status_msg, part_filename, part_size,
-                                reply_markup=process_cancel_keyboard(slot.sid),
-                            )
-                            part_tracker.start()
+                                part_tracker = ProgressTracker(
+                                    status_msg, part_filename, part_size,
+                                    file_index=link_idx,
+                                    file_total=total_links,
+                                    reply_markup=cancel_kb,
+                                )
+                                part_tracker.start()
+                                part_streamer = FileStreamer(part_path, part_filename)
+                                part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
 
-                            part_streamer = FileStreamer(part_path, part_filename)
+                                try:
+                                    msg_id, is_sent_to_bot = await _upload_file_to_backup(
+                                        bot, user_client, backup_peer, part_streamer, part_filename, part_size,
+                                        tracker=part_tracker,
+                                        thumb_raw=part_thumb,
+                                        video_meta=part_meta,
+                                        caption=part_caption,
+                                    )
+                                finally:
+                                    if hasattr(part_streamer, "close"):
+                                        await part_streamer.close()
+                                    await part_tracker.stop()
 
-                            part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
+                                if os.path.exists(part_path):
+                                    try:
+                                        os.remove(part_path)
+                                    except OSError:
+                                        pass
 
-                            msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                                bot, user_client, backup_peer, part_streamer, part_filename, part_size,
-                                tracker=part_tracker,
-                                thumb_raw=part_thumb,
-                                video_meta=part_meta,
-                                caption=part_caption,
-                            )
+                                if not msg_id:
+                                    errors.append(f"Pautan {link_idx}: gagal muat naik bahagian {part_num}")
+                                    continue
 
-                            if hasattr(part_streamer, "close"):
-                                await part_streamer.close()
-
-                            if not msg_id:
-                                await part_tracker.stop(f"❌ Gagal memuat naik bahagian {part_num}.")
-                                return
-
-                            await part_tracker.stop(f"⬆️ Menghantar bahagian {part_num}/{num_parts}…")
-                            delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=part_caption)
-
-                            if delivered:
-                                delivered_count += 1
                                 try:
                                     channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                                    link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
+                                    link_str = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
                                     await log_forward(
                                         message.from_user.username or "Unknown",
                                         msg_id,
                                         part_size,
                                         f"DirectLink/{part_filename}",
-                                        link
+                                        link_str,
                                     )
                                 except Exception as e:
                                     print(f"[DirectLink] Part logging error: {e}")
 
-                            if os.path.exists(part_path):
+                                if send_single:
+                                    delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=part_caption)
+                                    if delivered:
+                                        delivered_count += 1
+                                    else:
+                                        errors.append(f"Pautan {link_idx}: gagal hantar bahagian {part_num}")
+                                else:
+                                    if is_sent_to_bot:
+                                        delivered_count += 1
+                                    else:
+                                        uploaded_bucket.append((msg_id, "video", part_filename, part_size))
+                        finally:
+                            if os.path.exists(split_dir):
+                                shutil.rmtree(split_dir, ignore_errors=True)
+                            if temp_video_path and os.path.exists(temp_video_path):
                                 try:
-                                    os.remove(part_path)
-                                except Exception:
+                                    os.remove(temp_video_path)
+                                except OSError:
                                     pass
+                                temp_video_path = None
+                        continue
 
-                        if delivered_count == num_parts:
-                            try:
-                                await status_msg.delete()
-                            except Exception:
-                                pass
-                        else:
-                            await safe_edit(status_msg, f"⚠️ Selesai! {delivered_count}/{num_parts} bahagian berjaya dihantar.")
-                        return
-                    finally:
-                        if os.path.exists(split_dir):
-                            shutil.rmtree(split_dir, ignore_errors=True)
-
-                else:
-                    # Generate thumbnail (20% -> 45% -> 70% of duration)
                     duration = video_meta.get("duration", 0)
                     if not thumb_raw:
                         thumb_raw = await _generate_video_thumb(temp_video_path, duration)
-                        if thumb_raw:
-                            print(f"[DirectLink] Thumbnail generated: {len(thumb_raw)} bytes")
-                    else:
-                        print(f"[DirectLink] Skipping thumbnail generation, using custom thumbnail.")
-
-                    # Upload from temp file — download is already fully counted,
-                    # so don't pass on_download_chunk to FileStreamer.
                     streamer = FileStreamer(temp_video_path, file_name)
-            except WarpProxyError:
+                else:
+                    streamer = DirectLinkStreamer(
+                        direct_client,
+                        final_url,
+                        file_size,
+                        file_name,
+                        on_download_chunk=tracker.add_downloaded,
+                    )
+
+                video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
+                try:
+                    msg_id, is_sent_to_bot = await _upload_file_to_backup(
+                        bot, user_client, backup_peer, streamer, file_name, file_size,
+                        tracker=tracker,
+                        thumb_raw=thumb_raw,
+                        video_meta=video_meta,
+                        caption=video_caption,
+                    )
+                finally:
+                    if hasattr(streamer, "close"):
+                        await streamer.close()
+                    if tracker:
+                        await tracker.stop()
+                        tracker = None
+
+                if temp_video_path and os.path.exists(temp_video_path):
+                    try:
+                        os.remove(temp_video_path)
+                    except OSError as e:
+                        print(f"[DirectLink] Cleanup error: {e}")
+                    temp_video_path = None
+
+                if not msg_id:
+                    errors.append(f"Pautan {link_idx} (`{file_name}`): gagal memuat naik ke grup sandaran")
+                    continue
+
+                try:
+                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
+                    link_str = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
+                    await log_forward(
+                        message.from_user.username or "Unknown",
+                        msg_id,
+                        file_size,
+                        f"DirectLink/{file_name}",
+                        link_str,
+                    )
+                except Exception as e:
+                    print(f"[DirectLink] Logging error: {e}")
+
+                if send_single:
+                    delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=video_caption)
+                    if delivered:
+                        delivered_count += 1
+                    else:
+                        errors.append(f"Pautan {link_idx} (`{file_name}`): gagal dihantar ke anda")
+                    if link_idx < total_links:
+                        await asyncio.sleep(0.5)
+                else:
+                    if is_sent_to_bot:
+                        delivered_count += 1
+                    else:
+                        uploaded_bucket.append((msg_id, _classify(file_name), file_name, file_size))
+
+            except (asyncio.CancelledError, SessionInvalidError, WarpProxyError):
                 raise
             except Exception as e:
-                print(f"[DirectLink] Video processing error: {e}")
-                await tracker.stop(f"❌ Ralat pemprosesan video: {e}")
+                print(f"[DirectLink] Error processing link {link_idx}/{total_links}: {e}")
+                if tracker:
+                    await tracker.stop()
+                    tracker = None
                 if temp_video_path and os.path.exists(temp_video_path):
-                    os.remove(temp_video_path)
-                return
-        else:
-            # For non-videos: stream directly from URL (no temp file needed)
-            streamer = DirectLinkStreamer(
-                direct_client,
-                final_url,
-                file_size,
-                file_name,
-                on_download_chunk=tracker.add_downloaded,
+                    try:
+                        os.remove(temp_video_path)
+                    except OSError:
+                        pass
+                    temp_video_path = None
+                errors.append(f"Pautan {link_idx}: {e}")
+                continue
+
+        # Deliver collected files as album(s) when not in /single mode
+        if not send_single and uploaded_bucket:
+            sent_album_count, expected_album_count = await _deliver_to_user_multi(
+                bot,
+                user_id,
+                uploaded_bucket,
+                status_msg,
+                enable_caption=enable_caption,
+                exclude_words=exclude_words,
+                send_single=False,
+                finalize_status=False,
             )
+            delivered_count += sent_album_count
+            if sent_album_count < expected_album_count:
+                errors.append(f"{expected_album_count - sent_album_count} fail gagal dihantar ke anda")
 
-        # Generate caption for single video if enabled
-        video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
-
-        # Upload to backup group with metadata and thumbnail
-        try:
-            msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                bot, user_client, backup_peer, streamer, file_name, file_size, 
-                tracker=tracker,
-                thumb_raw=thumb_raw,
-                video_meta=video_meta,
-                caption=video_caption,
-            )
-        finally:
-            if hasattr(streamer, "close"):
-                await streamer.close()
-
-        # Clean up temp video file if created
-        if temp_video_path and os.path.exists(temp_video_path):
-            try:
-                os.remove(temp_video_path)
-            except Exception as e:
-                print(f"[DirectLink] Cleanup error: {e}")
-
-        if not msg_id:
-            await tracker.stop("❌ Gagal memuat naik ke grup sandaran.")
-            return
-
-        # Send to user
-        await tracker.stop("⬆️ Menghantar ke anda…")
-        delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=video_caption)
-
-        if delivered:
-            # Log the upload
-            try:
-                channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
-                await log_forward(
-                    message.from_user.username or "Unknown",
-                    msg_id,
-                    file_size,
-                    f"DirectLink/{file_name}",
-                    link
-                )
-            except Exception as e:
-                print(f"[DirectLink] Logging error: {e}")
-
+        # Finalize multi-link status message
+        if delivered_count > 0 and not errors and skipped_count == 0:
             try:
                 await status_msg.delete()
             except Exception:
                 pass
+        elif delivered_count == 0:
+            if skipped_count > 0 and not errors:
+                await safe_edit(
+                    status_msg,
+                    "❌ Tiada fail video dijumpai daripada pautan yang dihantar (`/skip` aktif).",
+                )
+            else:
+                lines = ["❌ **Semua pautan gagal diproses.**"]
+                if skipped_count > 0:
+                    lines.append(f"⏭ Dilangkau (`/skip`): {skipped_count}")
+                if errors:
+                    lines.append("")
+                    lines.extend(f"• {err}" for err in errors[:5])
+                    if len(errors) > 5:
+                        lines.append(f"• …dan {len(errors) - 5} lagi ralat")
+                await safe_edit(status_msg, "\n".join(lines))
         else:
-            await safe_edit(status_msg, "⚠️ Selesai! Fail telah dimuat naik ke grup sandaran tetapi gagal dihantar.")
+            lines = [f"⚠️ **Selesai!** {delivered_count} fail berjaya dihantar."]
+            if skipped_count > 0:
+                lines.append(f"⏭ Dilangkau (`/skip`): {skipped_count}")
+            if errors:
+                lines.append(f"❌ Gagal: {len(errors)}")
+                lines.append("")
+                lines.extend(f"• {err}" for err in errors[:5])
+                if len(errors) > 5:
+                    lines.append(f"• …dan {len(errors) - 5} lagi ralat")
+            await safe_edit(status_msg, "\n".join(lines))
 
     except asyncio.CancelledError:
         if tracker:

@@ -46,6 +46,7 @@ from app.database.db import (
 )
 from app.direct.handler import (
     EXCLUSIVE_DOMAINS,
+    extract_direct_urls,
     _generate_video_thumb,
     _get_backup_group_peer,
     _get_video_metadata,
@@ -973,6 +974,8 @@ async def page_hls_handler(bot: Client, message: Message) -> bool:
         return False
 
     message_text = message.text or message.caption or ""
+    if len(extract_direct_urls(message_text)) > 1:
+        return False
     match = PAGE_LINK_PATTERN.search(message_text)
     if not match or _owned_by_other_pipeline(message_text):
         return False

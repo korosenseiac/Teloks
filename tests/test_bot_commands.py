@@ -129,9 +129,10 @@ class TestCommandGuideAndBotCommands(unittest.TestCase):
 
         # Extract all backtick-quoted slash commands like `/foo` (ignore subcommand tokens after space)
         documented_tokens = set(re.findall(r"`/([a-z0-9_]+)(?:\s[^`]*)?`", guide))
-        # /skip is explicitly documented as an inline modifier (SKIP_PATTERN), not filters.command
+        # /skip and /single are explicitly documented as inline modifiers, not filters.command
         self.assertIn("skip", documented_tokens)
-        documented_slash_cmds = documented_tokens - {"skip"}
+        self.assertIn("single", documented_tokens)
+        documented_slash_cmds = documented_tokens - {"skip", "single"}
         self.assertEqual(
             documented_slash_cmds,
             registered,
