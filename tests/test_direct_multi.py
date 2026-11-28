@@ -489,5 +489,432 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_deliver.call_args.kwargs["exclude_words"], "x")
 
 
+class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        process_registry.active_user_processes.clear()
+        process_registry._slots_by_sid.clear()
+        caption_mod.user_caption_states.clear()
+        caption_mod._user_state_ids.clear()
+
+    def tearDown(self):
+        process_registry.active_user_processes.clear()
+        process_registry._slots_by_sid.clear()
+        caption_mod.user_caption_states.clear()
+        caption_mod._user_state_ids.clear()
+
+    def test_direct_client_guesses_non_mp4_video_extensions(self):
+        from app.direct.client import DirectLinkClient
+
+        c = DirectLinkClient()
+        self.assertEqual(c._guess_extension("video/x-matroska"), ".mkv")
+        self.assertEqual(c._guess_extension("video/webm; codecs=vp9"), ".webm")
+        self.assertEqual(c._guess_extension("video/quicktime"), ".mov")
+        self.assertEqual(c._guess_extension("video/x-msvideo"), ".avi")
+        self.assertEqual(c._guess_extension("video/mp2t"), ".ts")
+        self.assertEqual(c._guess_extension("video/x-flv"), ".flv")
+        self.assertEqual(c._guess_extension("video/x-ms-wmv"), ".wmv")
+        self.assertEqual(c._guess_extension("video/3gpp"), ".3gp")
+
+    async def test_single_direct_converts_non_mp4_only(self):
+        from app.utils.video_compressor import ConvertResult
+
+        for filename, expect_conv in (("clip.avi", True), ("clip.mp4", False)):
+            user_id = 8101
+            url = f"https://cdn.example.com/{filename}"
+            msg, status_msg = _make_user_message(user_id, url)
+            slot = process_registry.reserve_process(user_id, "direct", status_msg=status_msg)
+
+            class _Client:
+                async def resolve(self, u):
+                    return {"url": u, "filename": filename, "size": 500}
+
+                async def close(self):
+                    pass
+
+            async def fake_dl(client, u, fname, fsize, on_download_chunk=None):
+                fd, path = tempfile.mkstemp(suffix=os.path.splitext(fname)[1])
+                os.close(fd)
+                with open(path, "wb") as fh:
+                    fh.write(b"1" * fsize)
+                return path
+
+            conv_calls = []
+
+            async def fake_conv(path, fname, status_cb=None):
+                conv_calls.append(fname)
+                new_path = os.path.splitext(path)[0] + "_conv.mp4"
+                with open(new_path, "wb") as fh:
+                    fh.write(b"2" * 512)
+                os.remove(path)
+                return ConvertResult(
+                    path=new_path,
+                    name=os.path.splitext(fname)[0] + ".mp4",
+                    size=512,
+                    converted=True,
+                )
+
+            uploaded_names = []
+
+            async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+                uploaded_names.append((fname, fsize))
+                return 501, False
+
+            bot = MagicMock()
+            bot.copy_message = AsyncMock(return_value=MagicMock())
+
+            with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
+                 patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
+                 patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
+                 patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
+                 patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
+                 patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
+                 patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
+                 patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
+                 patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+                 patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+                 patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
+                 patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+                await direct_handler.process_direct_download(
+                    bot, user_id, msg, status_msg,
+                    urls=[url], send_single=False, enable_caption=False,
+                    slot_sid=slot.sid,
+                )
+
+            if expect_conv:
+                self.assertEqual(conv_calls, ["clip.avi"])
+                self.assertEqual(uploaded_names, [("clip.mp4", 512)])
+            else:
+                self.assertEqual(conv_calls, [])
+                self.assertEqual(uploaded_names, [("clip.mp4", 500)])
+
+    async def test_multi_link_converts_non_mp4_and_preserves_exact_arrangement(self):
+        from app.utils.video_compressor import ConvertResult
+
+        urls = [
+            "https://cdn.example.com/ep1.mkv",
+            "https://cdn.example.com/ep2.mp4",
+            "https://cdn.example.com/ep3.avi",
+            "https://cdn.example.com/ep4.webm",
+        ]
+        meta_map = {
+            u: {"url": u, "filename": u.rsplit("/", 1)[-1], "size": 400}
+            for u in urls
+        }
+
+        for send_single in (False, True):
+            user_id = 8201
+            msg, status_msg = _make_user_message(user_id, "\n".join(urls))
+            slot = process_registry.reserve_process(user_id, "direct", status_msg=status_msg)
+
+            class _Client:
+                async def resolve(self, u):
+                    return meta_map[u]
+
+                async def close(self):
+                    pass
+
+            async def fake_dl(client, u, fname, fsize, on_download_chunk=None):
+                fd, path = tempfile.mkstemp(suffix=os.path.splitext(fname)[1])
+                os.close(fd)
+                with open(path, "wb") as fh:
+                    fh.write(b"1" * fsize)
+                return path
+
+            converted_inputs = []
+
+            async def fake_conv(path, fname, status_cb=None):
+                converted_inputs.append(fname)
+                new_path = os.path.splitext(path)[0] + "_conv.mp4"
+                with open(new_path, "wb") as fh:
+                    fh.write(b"2" * 450)
+                os.remove(path)
+                return ConvertResult(
+                    path=new_path,
+                    name=os.path.splitext(fname)[0] + ".mp4",
+                    size=450,
+                    converted=True,
+                )
+
+            next_mid = [100]
+            mid_to_name = {}
+
+            async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+                next_mid[0] += 1
+                mid = next_mid[0]
+                mid_to_name[mid] = fname
+                return mid, False
+
+            bot = MagicMock()
+            bot.get_messages = AsyncMock(
+                side_effect=lambda chat_id, ids: [_make_backup_msg(i, "video") for i in ids]
+            )
+            bot.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
+            bot.copy_message = AsyncMock(return_value=MagicMock())
+
+            with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
+                 patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
+                 patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
+                 patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
+                 patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
+                 patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
+                 patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
+                 patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
+                 patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+                 patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+                 patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
+                 patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+                await direct_handler.process_direct_download(
+                    bot, user_id, msg, status_msg,
+                    urls=urls, send_single=send_single, enable_caption=True,
+                    slot_sid=slot.sid,
+                )
+
+            # Only non-MP4 videos were converted
+            self.assertEqual(converted_inputs, ["ep1.mkv", "ep3.avi", "ep4.webm"])
+            self.assertEqual(
+                [mid_to_name[m] for m in sorted(mid_to_name)],
+                ["ep1.mp4", "ep2.mp4", "ep3.mp4", "ep4.mp4"],
+            )
+            if not send_single:
+                bot.send_media_group.assert_awaited_once()
+                media_sent = bot.send_media_group.call_args.args[1]
+                self.assertEqual([m.media for m in media_sent], ["video_fid_101", "video_fid_102", "video_fid_103", "video_fid_104"])
+                self.assertEqual([m.caption for m in media_sent], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
+            else:
+                self.assertEqual([c.kwargs["message_id"] for c in bot.copy_message.call_args_list], [101, 102, 103, 104])
+                self.assertEqual([c.kwargs["caption"] for c in bot.copy_message.call_args_list], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
+
+    async def test_multi_link_mixed_media_preserves_exact_user_message_order(self):
+        from app.utils.video_compressor import ConvertResult
+
+        urls = [
+            "https://cdn.example.com/1_vid.mkv",
+            "https://cdn.example.com/2_pic.jpg",
+            "https://cdn.example.com/3_vid.avi",
+            "https://cdn.example.com/4_doc.pdf",
+            "https://cdn.example.com/5_vid.webm",
+        ]
+        meta_map = {
+            u: {"url": u, "filename": u.rsplit("/", 1)[-1], "size": 300}
+            for u in urls
+        }
+        user_id = 8301
+        msg, status_msg = _make_user_message(user_id, "\n".join(urls))
+        slot = process_registry.reserve_process(user_id, "direct", status_msg=status_msg)
+
+        class _Client:
+            async def resolve(self, u):
+                return meta_map[u]
+
+            async def close(self):
+                pass
+
+        async def fake_dl(client, u, fname, fsize, on_download_chunk=None):
+            fd, path = tempfile.mkstemp(suffix=os.path.splitext(fname)[1])
+            os.close(fd)
+            with open(path, "wb") as fh:
+                fh.write(b"1" * fsize)
+            return path
+
+        async def fake_conv(path, fname, status_cb=None):
+            new_path = os.path.splitext(path)[0] + "_conv.mp4"
+            with open(new_path, "wb") as fh:
+                fh.write(b"2" * 320)
+            os.remove(path)
+            return ConvertResult(
+                path=new_path,
+                name=os.path.splitext(fname)[0] + ".mp4",
+                size=320,
+                converted=True,
+            )
+
+        next_mid = [200]
+        uploaded_kinds = {}
+
+        async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+            next_mid[0] += 1
+            mid = next_mid[0]
+            uploaded_kinds[mid] = direct_handler._classify(fname)
+            return mid, False
+
+        delivery_events = []
+
+        async def fake_send_group(uid, ml):
+            delivery_events.append(("album", [m.media for m in ml]))
+            return [MagicMock() for _ in ml]
+
+        async def fake_copy(**kw):
+            delivery_events.append(("single", kw["message_id"]))
+            return MagicMock()
+
+        bot = MagicMock()
+        bot.get_messages = AsyncMock(
+            side_effect=lambda chat_id, ids: [_make_backup_msg(i, uploaded_kinds[i]) for i in ids]
+        )
+        bot.send_media_group = AsyncMock(side_effect=fake_send_group)
+        bot.copy_message = AsyncMock(side_effect=fake_copy)
+
+        with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
+             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
+             patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
+             patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
+             patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
+             patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
+             patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
+             patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
+             patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+             patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
+             patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+            await direct_handler.process_direct_download(
+                bot, user_id, msg, status_msg,
+                urls=urls, send_single=False, enable_caption=False,
+                slot_sid=slot.sid,
+            )
+
+        # Exact user arrangement: [vid1, pic2, vid3] album -> doc4 single -> vid5 single
+        self.assertEqual(
+            delivery_events,
+            [
+                ("album", ["video_fid_201", "photo_fid_202", "video_fid_203"]),
+                ("single", 204),
+                ("single", 205),
+            ],
+        )
+
+    async def test_multi_link_flushes_bucket_before_large_user_client_upload(self):
+        from app.utils.video_compressor import ConvertResult
+
+        urls = [
+            "https://cdn.example.com/1_a.mkv",
+            "https://cdn.example.com/2_huge.mkv",
+            "https://cdn.example.com/3_c.avi",
+        ]
+        user_id = 8401
+        msg, status_msg = _make_user_message(user_id, "\n".join(urls), is_premium=True)
+        slot = process_registry.reserve_process(user_id, "direct", status_msg=status_msg)
+
+        small_thresh = 1000
+        size_map = {
+            "1_a.mkv": 400,
+            "2_huge.mkv": 1500,  # > small_thresh -> triggers user_client upload
+            "3_c.avi": 400,
+        }
+
+        class _Client:
+            async def resolve(self, u):
+                fn = u.rsplit("/", 1)[-1]
+                return {"url": u, "filename": fn, "size": size_map[fn]}
+
+            async def close(self):
+                pass
+
+        async def fake_dl(client, u, fname, fsize, on_download_chunk=None):
+            fd, path = tempfile.mkstemp(suffix=os.path.splitext(fname)[1])
+            os.close(fd)
+            with open(path, "wb") as fh:
+                fh.write(b"1" * fsize)
+            return path
+
+        async def fake_conv(path, fname, status_cb=None):
+            new_path = os.path.splitext(path)[0] + "_conv.mp4"
+            sz = os.path.getsize(path)
+            with open(new_path, "wb") as fh:
+                fh.write(b"2" * sz)
+            os.remove(path)
+            return ConvertResult(
+                path=new_path,
+                name=os.path.splitext(fname)[0] + ".mp4",
+                size=sz,
+                converted=True,
+            )
+
+        events = []
+        next_mid = [300]
+
+        async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+            next_mid[0] += 1
+            mid = next_mid[0]
+            if fsize > small_thresh:
+                events.append(("user_client_deliver", fname))
+                return mid, True
+            return mid, False
+
+        async def fake_copy(**kw):
+            events.append(("bot_copy", kw["message_id"]))
+            return MagicMock()
+
+        bot = MagicMock()
+        bot.get_messages = AsyncMock(
+            side_effect=lambda chat_id, ids: [_make_backup_msg(i, "video") for i in ids]
+        )
+        bot.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
+        bot.copy_message = AsyncMock(side_effect=fake_copy)
+
+        with patch.object(direct_handler, "BOT_MAX_UPLOAD", small_thresh), \
+             patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
+             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
+             patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
+             patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
+             patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
+             patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
+             patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
+             patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
+             patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+             patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
+             patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+            await direct_handler.process_direct_download(
+                bot, user_id, msg, status_msg,
+                urls=urls, send_single=False, enable_caption=False,
+                slot_sid=slot.sid,
+            )
+
+        # 1_a.mp4 (mid 301) flushed BEFORE 2_huge.mp4 delivers via user_client, then 3_c.mp4 (mid 303)
+        self.assertEqual(
+            events,
+            [
+                ("bot_copy", 301),
+                ("user_client_deliver", "2_huge.mp4"),
+                ("bot_copy", 303),
+            ],
+        )
+
+    async def test_deliver_to_user_multi_safety_net_preserves_order(self):
+        uploaded = [
+            (401, "video", "v1.mp4", 100),
+            (402, "video", "v2.mp4", 100),
+            (403, "video", "v3.mp4", 100),
+        ]
+        status_msg = MagicMock()
+        status_msg.edit = AsyncMock()
+        status_msg.delete = AsyncMock()
+
+        # First pass fails every copy_message; safety-net pass succeeds in order
+        attempts = {}
+        delivered_order = []
+
+        async def flaky_copy(**kw):
+            mid = kw["message_id"]
+            attempts[mid] = attempts.get(mid, 0) + 1
+            if attempts[mid] <= 3:  # fail all 3 retries in first pass
+                raise RuntimeError("transient")
+            delivered_order.append(mid)
+            return MagicMock()
+
+        bot = MagicMock()
+        bot.copy_message = AsyncMock(side_effect=flaky_copy)
+
+        with patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+             patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+            sent, total = await direct_handler._deliver_to_user_multi(
+                bot, 555, uploaded, status_msg,
+                send_single=True, finalize_status=False,
+            )
+
+        self.assertEqual((sent, total), (3, 3))
+        self.assertEqual(delivered_order, [401, 402, 403])
+
+
 if __name__ == "__main__":
     unittest.main()

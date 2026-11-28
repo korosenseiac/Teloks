@@ -76,8 +76,16 @@ from app.utils.caption import (
     get_caption_choice_keyboard,
     set_caption_state,
 )
-from app.utils.video_compressor import convert_mkv_to_mp4, is_convertible
+from app.direct.converter import (
+    convert_direct_video_to_mp4,
+    is_direct_video,
+    needs_mp4_conversion,
+)
 from app.warp import WarpProxyError
+
+# Bot (non-premium) is limited to 4000 parts × 512 KB = 2,097,152,000 bytes (~1.95 GiB).
+# Larger files route through user_client (premium) directly to the bot chat.
+BOT_MAX_UPLOAD = 4000 * 512 * 1024
 
 # ---------------------------------------------------------------------------
 # Pattern matching for direct links
@@ -523,10 +531,9 @@ async def _upload_file_to_backup(
     try:
         on_ul = tracker.add_uploaded if tracker else None
         
-        # Bot (non-premium) is limited to 4000 parts × 512 KB = 2,097,152,000 bytes.
+        # Bot (non-premium) is limited to BOT_MAX_UPLOAD (~1.95 GiB).
         # User (premium) can handle up to 8000 parts × 512 KB = 4,194,304,000 bytes.
         # Route to user_client for anything the bot can't handle.
-        BOT_MAX_UPLOAD = 4000 * 512 * 1024  # 2,097,152,000 bytes (~1.95 GiB)
         if file_size <= BOT_MAX_UPLOAD:
             upload_client = bot
         else:
@@ -780,50 +787,58 @@ async def _send_album_to_user(
             backup_msgs = [backup_msgs]
 
         msg_map = {m.id: m for m in backup_msgs if m and not getattr(m, "empty", False)}
-        media_list = []
-        valid_mids = []
+        # Partition into consecutive runs by (is_document) so Telegram never
+        # receives an invalid mixed InputMediaDocument + InputMediaPhoto/Video
+        # group while strictly preserving item order.
+        runs: List[Tuple[bool, List[Tuple[int, str, str, int, Any]]]] = []
         for mid, kind, name, size in chunk:
             msg = msg_map.get(mid)
             if not msg:
                 continue
             if msg.photo:
-                media_list.append(InputMediaPhoto(msg.photo.file_id))
-                valid_mids.append(msg.id)
+                media_obj = InputMediaPhoto(msg.photo.file_id)
+                is_doc = False
             elif msg.video:
                 cap = generate_video_caption(name, exclude_words) if enable_caption else None
-                media_list.append(InputMediaVideo(msg.video.file_id, caption=cap, parse_mode=ParseMode.HTML if cap else None))
-                valid_mids.append(msg.id)
+                media_obj = InputMediaVideo(msg.video.file_id, caption=cap, parse_mode=ParseMode.HTML if cap else None)
+                is_doc = False
             elif msg.document:
-                media_list.append(InputMediaDocument(msg.document.file_id))
-                valid_mids.append(msg.id)
+                media_obj = InputMediaDocument(msg.document.file_id)
+                is_doc = True
+            else:
+                continue
+            if runs and runs[-1][0] == is_doc:
+                runs[-1][1].append((mid, kind, name, size, media_obj))
+            else:
+                runs.append((is_doc, [(mid, kind, name, size, media_obj)]))
 
-        if not media_list:
+        if not runs:
             for mid, kind, name, size in chunk:
                 await _send_single(mid, name, kind)
                 await asyncio.sleep(0.5)
             continue
 
-        if len(media_list) == 1:
-            single_item = next((item for item in chunk if item[0] == valid_mids[0]), None)
-            s_name = single_item[2] if single_item else ""
-            s_kind = single_item[1] if single_item else ""
-            await _send_single(valid_mids[0], s_name, s_kind)
-        else:
-            r = await _safe_send(
-                lambda _ml=media_list: bot.send_media_group(user_id, _ml)
-            )
-            if r:
-                actual = len(r) if isinstance(r, list) else 0
-                if actual == len(media_list):
-                    delivered_mids.update(valid_mids)
-                else:
-                    print(f"[DirectLink] Album partial: sent {actual}/{len(media_list)}")
-                    for vm in valid_mids[:actual]:
-                        delivered_mids.add(vm)
+        for _, run_entries in runs:
+            media_list = [entry[4] for entry in run_entries]
+            valid_mids = [entry[0] for entry in run_entries]
+            if len(media_list) == 1:
+                mid0, kind0, name0, _, _ = run_entries[0]
+                await _send_single(mid0, name0, kind0)
             else:
-                print("[DirectLink] Album send failed, falling back to individual sends")
-                for mid, kind, name, size in chunk:
-                    if mid in valid_mids:
+                r = await _safe_send(
+                    lambda _ml=media_list: bot.send_media_group(user_id, _ml)
+                )
+                if r:
+                    actual = len(r) if isinstance(r, list) else 0
+                    if actual == len(media_list):
+                        delivered_mids.update(valid_mids)
+                    else:
+                        print(f"[DirectLink] Album partial: sent {actual}/{len(media_list)}")
+                        for vm in valid_mids[:actual]:
+                            delivered_mids.add(vm)
+                else:
+                    print("[DirectLink] Album send failed, falling back to individual sends")
+                    for mid, kind, name, size, _ in run_entries:
                         await _send_single(mid, name, kind)
                         await asyncio.sleep(0.5)
 
@@ -839,15 +854,21 @@ async def _deliver_to_user_multi(
     exclude_words: Optional[str] = None,
     send_single: bool = False,
     finalize_status: bool = True,
+    preserve_order: bool = False,
 ) -> Tuple[int, int]:
     """
     Deliver all uploaded backup-group files to the user.
 
-    When ``send_single`` is False (default), photos are sent as album(s) first,
-    then videos as album(s), then other files individually.
+    When ``send_single`` is False and ``preserve_order`` is False (default,
+    used by archives), photos are sent as album(s) first, then videos as
+    album(s), then other files individually.
+    When ``send_single`` is False and ``preserve_order`` is True (used by
+    multi-link batches), items are delivered in exact input order: consecutive
+    photo/video items are grouped into mixed media-group albums, and non-album
+    items flush the current run and are sent individually at their exact slot.
     When ``send_single`` is True, every file is sent as an individual message
     in original order (never grouped into an album).
-    Includes a safety-net pass for any missed deliveries.
+    Includes an ordered safety-net pass for any missed deliveries.
     Returns ``(sent_count, total_to_send)``.
     """
     if not uploaded:
@@ -878,6 +899,28 @@ async def _deliver_to_user_multi(
             await _send_single_item(mid, n, k)
             if idx_item + 1 < len(uploaded):
                 await asyncio.sleep(0.5)
+    elif preserve_order:
+        album_run: List[Tuple[int, str, str, int]] = []
+        for item in uploaded:
+            mid, k, n, s = item
+            if k in ("photo", "video"):
+                album_run.append(item)
+            else:
+                if album_run:
+                    await _send_album_to_user(
+                        bot, user_id, album_run, delivered_mids,
+                        enable_caption=enable_caption,
+                        exclude_words=exclude_words,
+                    )
+                    album_run.clear()
+                await _send_single_item(mid, n, k)
+                await asyncio.sleep(0.5)
+        if album_run:
+            await _send_album_to_user(
+                bot, user_id, album_run, delivered_mids,
+                enable_caption=enable_caption,
+                exclude_words=exclude_words,
+            )
     else:
         photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
         videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
@@ -895,21 +938,16 @@ async def _deliver_to_user_multi(
             await _send_single_item(mid, n, k)
             await asyncio.sleep(0.5)
 
-    # Safety net — resend anything not confirmed delivered
-    all_mids = {mid for mid, k, n, s in uploaded}
-    missing_mids = all_mids - delivered_mids
-    item_map = {item[0]: item for item in uploaded}
+    # Safety net — resend anything not confirmed delivered, preserving exact order
+    missing_items = [item for item in uploaded if item[0] not in delivered_mids]
 
-    if missing_mids:
+    if missing_items:
         print(
-            f"[DirectLink] Safety net: {len(missing_mids)} file(s) not "
+            f"[DirectLink] Safety net: {len(missing_items)} file(s) not "
             "confirmed delivered, resending individually"
         )
         await asyncio.sleep(2)
-        for mid in missing_mids:
-            item = item_map.get(mid)
-            name = item[2] if item else ""
-            kind = item[1] if item else ""
+        for mid, kind, name, size in missing_items:
             await _send_single_item(mid, name, kind)
             await asyncio.sleep(1)
 
@@ -1303,16 +1341,20 @@ async def _handle_archive(
                 video_meta = None
                 vid_caption = None
                 if mf["kind"] == "video":
-                    # Remux MKV → MP4 first (stream copy, no quality loss) so the
-                    # metadata, thumbnail, progress tracker and upload below all
-                    # operate on the converted file and its real byte count.
-                    if is_convertible(mf["name"]):
-                        _conv = await convert_mkv_to_mp4(mf["path"], mf["name"])
+                    # Convert any non-MP4 Direct video → MP4 (stream copy first,
+                    # zero compression) so metadata, thumbnail, progress tracker
+                    # and upload all operate on the converted MP4 and real size.
+                    if needs_mp4_conversion(mf["name"]):
+                        _conv = await convert_direct_video_to_mp4(
+                            mf["path"],
+                            mf["name"],
+                            status_cb=lambda t: safe_edit(status_msg, t, reply_markup=status_markup),
+                        )
                         if _conv.converted:
                             mf["path"], mf["name"], mf["size"] = (
                                 _conv.path, _conv.name, _conv.size,
                             )
-                            # Remuxing can change the byte count slightly, so the
+                            # Conversion can change the byte count slightly, so the
                             # Telegram size limit must be re-checked with the new
                             # size and the converted file cleaned up if oversized.
                             if mf["size"] > size_limit:
@@ -1695,7 +1737,7 @@ async def process_direct_download(
             final_url = metadata.get("url", single_url)
 
             is_arch = is_archive(file_name)
-            is_video = _ext(file_name) in VIDEO_EXTS
+            is_video = is_direct_video(file_name)
 
             if skip_non_videos and not is_arch and not is_video:
                 await safe_edit(status_msg, "❌ Fail ini bukannya video. Melangkau (skip).")
@@ -1756,10 +1798,10 @@ async def process_direct_download(
                         on_download_chunk=tracker.add_downloaded,
                     )
 
-                    if is_convertible(file_name):
-                        _conv = await convert_mkv_to_mp4(
+                    if needs_mp4_conversion(file_name):
+                        _conv = await convert_direct_video_to_mp4(
                             temp_video_path, file_name,
-                            status_cb=lambda t: safe_edit(status_msg, t),
+                            status_cb=lambda t: safe_edit(status_msg, t, reply_markup=cancel_kb),
                         )
                         if _conv.converted:
                             temp_video_path = _conv.path
@@ -1770,6 +1812,10 @@ async def process_direct_download(
                     print(f"[DirectLink] Video metadata: {video_meta}")
 
                     actual_video_size = os.path.getsize(temp_video_path)
+                    file_size = actual_video_size
+                    tracker.file_name = file_name
+                    tracker.file_size = file_size
+                    tracker.downloaded = file_size
 
                     if actual_video_size > size_limit:
                         import math
@@ -1962,10 +2008,34 @@ async def process_direct_download(
         # Multi-link flow (album by default, individual messages with /single)
         # ------------------------------------------------------------------
         total_links = len(resolved_urls)
-        uploaded_bucket: List[Tuple[int, str, str, int]] = []
+        ordered_bucket: List[Tuple[int, int, Tuple[int, str, str, int]]] = []
         delivered_count = 0
         skipped_count = 0
         errors: List[str] = []
+
+        async def _flush_ordered_bucket() -> None:
+            nonlocal delivered_count
+            if not ordered_bucket:
+                return
+            ordered_bucket.sort(key=lambda entry: (entry[0], entry[1]))
+            items = [entry[2] for entry in ordered_bucket]
+            ordered_bucket.clear()
+            sent_album_count, expected_album_count = await _deliver_to_user_multi(
+                bot,
+                user_id,
+                items,
+                status_msg,
+                enable_caption=enable_caption,
+                exclude_words=exclude_words,
+                send_single=False,
+                finalize_status=False,
+                preserve_order=True,
+            )
+            delivered_count += sent_album_count
+            if sent_album_count < expected_album_count:
+                errors.append(
+                    f"{expected_album_count - sent_album_count} fail gagal dihantar ke anda"
+                )
 
         for link_idx, current_url in enumerate(resolved_urls, 1):
             if is_cancelled(user_id):
@@ -1990,7 +2060,7 @@ async def process_direct_download(
             final_url = metadata.get("url", current_url)
 
             is_arch = is_archive(file_name)
-            is_video = _ext(file_name) in VIDEO_EXTS
+            is_video = is_direct_video(file_name)
 
             if skip_non_videos and not is_arch and not is_video:
                 skipped_count += 1
@@ -2027,6 +2097,7 @@ async def process_direct_download(
                         else:
                             errors.append(f"Pautan {link_idx} (`{file_name}`): tiada media berjaya dimuat naik daripada arkib")
                     else:
+                        arch_items: List[Tuple[int, str, str, int]] = []
                         arch_count = await _handle_archive(
                             bot, direct_client, backup_peer, message, status_msg,
                             user_id, final_url, file_name, file_size,
@@ -2036,9 +2107,11 @@ async def process_direct_download(
                             exclude_words=exclude_words,
                             status_markup=cancel_kb,
                             send_single=False,
-                            collect_into=uploaded_bucket,
+                            collect_into=arch_items,
                             finalize_status=False,
                         )
+                        for sub_idx, item in enumerate(arch_items):
+                            ordered_bucket.append((link_idx, sub_idx, item))
                         if arch_count == 0:
                             errors.append(f"Pautan {link_idx} (`{file_name}`): tiada media berjaya dimuat naik daripada arkib")
                     continue
@@ -2060,10 +2133,12 @@ async def process_direct_download(
                         on_download_chunk=tracker.add_downloaded,
                     )
 
-                    if is_convertible(file_name):
-                        _conv = await convert_mkv_to_mp4(
+                    if needs_mp4_conversion(file_name):
+                        _conv = await convert_direct_video_to_mp4(
                             temp_video_path, file_name,
-                            status_cb=lambda t: safe_edit(status_msg, t),
+                            status_cb=lambda t, _i=link_idx, _n=total_links: safe_edit(
+                                status_msg, f"[{_i}/{_n}] {t}", reply_markup=cancel_kb
+                            ),
                         )
                         if _conv.converted:
                             temp_video_path = _conv.path
@@ -2072,6 +2147,10 @@ async def process_direct_download(
 
                     video_meta = await _get_video_metadata(temp_video_path)
                     actual_video_size = os.path.getsize(temp_video_path)
+                    file_size = actual_video_size
+                    tracker.file_name = file_name
+                    tracker.file_size = file_size
+                    tracker.downloaded = file_size
 
                     if actual_video_size > size_limit:
                         import math
@@ -2115,6 +2194,11 @@ async def process_direct_download(
                                 else:
                                     part_thumb = await _generate_video_thumb(part_path, int(dur_sec))
                                 part_meta = await _get_video_metadata(part_path)
+
+                                # Flush earlier bucket items before a >2 GB user_client
+                                # upload (which delivers immediately to the user's chat).
+                                if not send_single and part_size > BOT_MAX_UPLOAD and ordered_bucket:
+                                    await _flush_ordered_bucket()
 
                                 part_tracker = ProgressTracker(
                                     status_msg, part_filename, part_size,
@@ -2172,7 +2256,7 @@ async def process_direct_download(
                                     if is_sent_to_bot:
                                         delivered_count += 1
                                     else:
-                                        uploaded_bucket.append((msg_id, "video", part_filename, part_size))
+                                        ordered_bucket.append((link_idx, part_num, (msg_id, "video", part_filename, part_size)))
                         finally:
                             if os.path.exists(split_dir):
                                 shutil.rmtree(split_dir, ignore_errors=True)
@@ -2196,6 +2280,12 @@ async def process_direct_download(
                         file_name,
                         on_download_chunk=tracker.add_downloaded,
                     )
+
+                # Flush earlier bucket items before a >2 GB user_client upload
+                # (which delivers immediately to the user's chat) so the user
+                # receives every link in exact message arrangement.
+                if not send_single and file_size > BOT_MAX_UPLOAD and ordered_bucket:
+                    await _flush_ordered_bucket()
 
                 video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
                 try:
@@ -2249,7 +2339,7 @@ async def process_direct_download(
                     if is_sent_to_bot:
                         delivered_count += 1
                     else:
-                        uploaded_bucket.append((msg_id, _classify(file_name), file_name, file_size))
+                        ordered_bucket.append((link_idx, 0, (msg_id, _classify(file_name), file_name, file_size)))
 
             except (asyncio.CancelledError, SessionInvalidError, WarpProxyError):
                 raise
@@ -2267,21 +2357,9 @@ async def process_direct_download(
                 errors.append(f"Pautan {link_idx}: {e}")
                 continue
 
-        # Deliver collected files as album(s) when not in /single mode
-        if not send_single and uploaded_bucket:
-            sent_album_count, expected_album_count = await _deliver_to_user_multi(
-                bot,
-                user_id,
-                uploaded_bucket,
-                status_msg,
-                enable_caption=enable_caption,
-                exclude_words=exclude_words,
-                send_single=False,
-                finalize_status=False,
-            )
-            delivered_count += sent_album_count
-            if sent_album_count < expected_album_count:
-                errors.append(f"{expected_album_count - sent_album_count} fail gagal dihantar ke anda")
+        # Deliver collected files as ordered album(s) when not in /single mode
+        if not send_single and ordered_bucket:
+            await _flush_ordered_bucket()
 
         # Finalize multi-link status message
         if delivered_count > 0 and not errors and skipped_count == 0:

@@ -68,6 +68,19 @@ CONVERT_CONCURRENCY = int(os.getenv("CONVERT_CONCURRENCY", "1"))
 CONVERT_TEMP_DIR = os.getenv("CONVERT_TEMP_DIR", "")
 
 # ---------------------------------------------------------------------------
+# Direct feature: non-MP4 video → MP4 (fastest stream-copy first, low-RAM VPS)
+# ---------------------------------------------------------------------------
+# Specific to the Direct link pipeline only (does not affect Torrent or other
+# handlers). Any downloaded Direct video whose extension is not .mp4 is
+# remuxed into MP4 using stream copy (zero video re-encoding / compression)
+# whenever the video codec is MP4-compatible, falling back to an ultra-fast,
+# thread-capped low-RAM transcode only for exotic codecs (VP8/WMV/FLV1/etc.).
+DIRECT_VIDEO_TO_MP4 = os.getenv("DIRECT_VIDEO_TO_MP4", "true").lower() in ("1", "true", "yes", "on")
+DIRECT_CONVERT_TIMEOUT = int(os.getenv("DIRECT_CONVERT_TIMEOUT", str(CONVERT_TIMEOUT)))
+DIRECT_REENCODE_FALLBACK = os.getenv("DIRECT_REENCODE_FALLBACK", "true").lower() in ("1", "true", "yes", "on")
+DIRECT_REENCODE_THREADS = int(os.getenv("DIRECT_REENCODE_THREADS", "2"))
+
+# ---------------------------------------------------------------------------
 # HLS / m3u8 → MP4 (download + stream-copy remux)
 # ---------------------------------------------------------------------------
 # Enabled by default. The stream is downloaded (parallel, SOCKS5-proxy aware)
