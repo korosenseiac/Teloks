@@ -136,40 +136,32 @@ async def _collect_own_files(
 ) -> List[Dict[str, Any]]:
     """
     Recursively list files inside your own TeraBox directory (api/list).
-    Handles pagination to ensure ALL files are collected.
+    Delegates full pagination to ``tb_client.get_remote_dir_all`` so ALL
+    files are collected even when ``has_more`` is omitted by TeraBox.
     """
     if depth > max_depth:
         return []
 
+    result = await tb_client.get_remote_dir_all(remote_dir)
+    if not result or result.get("errno", -1) != 0:
+        return []
+
+    entries = result.get("list", [])
+    if not entries:
+        return []
+
     files: List[Dict[str, Any]] = []
-    page = 1
-
-    while True:
-        result = await tb_client.get_remote_dir(remote_dir, page=page)
-        if not result or result.get("errno", -1) != 0:
-            break
-
-        entries = result.get("list", [])
-        if not entries:
-            break
-
-        for entry in entries:
-            if str(entry.get("isdir", "0")) != "0":
-                sub = await _collect_own_files(
-                    tb_client,
-                    remote_dir=entry.get("path", ""),
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                )
-                files.extend(sub)
-            else:
-                files.append(entry)
-
-        # Check if there are more pages
-        has_more = result.get("has_more", 0)
-        if not has_more:
-            break
-        page += 1
+    for entry in entries:
+        if str(entry.get("isdir", "0")) != "0":
+            sub = await _collect_own_files(
+                tb_client,
+                remote_dir=entry.get("path", ""),
+                depth=depth + 1,
+                max_depth=max_depth,
+            )
+            files.extend(sub)
+        else:
+            files.append(entry)
 
     return files
 
@@ -405,15 +397,15 @@ async def navigate_temp_folder(
     if depth > 10:
         return ("", "cancel")  # Safety limit
     
-    # Query the directory
+    # Query the directory (all pages)
     try:
-        result = await tb_client.get_remote_dir(current_path, page=1)
+        result = await tb_client.get_remote_dir_all(current_path)
     except Exception as e:
         print(f"[TeraBox] navigate_temp_folder error querying {current_path}: {e}")
         return ("", "cancel")
     
     if not result or result.get("errno", -1) != 0:
-        print(f"[TeraBox] get_remote_dir failed for {current_path}: errno={result.get('errno') if result else 'None'}")
+        print(f"[TeraBox] get_remote_dir_all failed for {current_path}: errno={result.get('errno') if result else 'None'}")
         return ("", "cancel")
     
     entries = result.get("list", [])
@@ -426,7 +418,8 @@ async def navigate_temp_folder(
     subfolders = [e for e in entries if str(e.get("isdir", "0")) != "0"]
     files_here = [e for e in entries if str(e.get("isdir", "0")) == "0"]
     
-    # Build inline keyboard
+    # Build inline keyboard (Telegram caps inline keyboards at 100 buttons)
+    MAX_SUBFOLDER_BUTTONS = 90
     keyboard = []
     
     # Row 1: "Fail Semasa Sahaja" (if there are files in this folder)
@@ -440,7 +433,7 @@ async def navigate_temp_folder(
         ])
     
     # Rows 2+: Subfolder buttons
-    for idx, folder in enumerate(subfolders):
+    for idx, folder in enumerate(subfolders[:MAX_SUBFOLDER_BUTTONS]):
         folder_name = folder.get("server_filename", f"Folder {idx+1}")
         if len(folder_name) > 25:
             folder_name = folder_name[:22] + "…"
@@ -483,10 +476,16 @@ async def navigate_temp_folder(
     }
     
     folder_display = current_path if current_path != "/" else "📂 Root"
+    extra_note = ""
+    if len(subfolders) > MAX_SUBFOLDER_BUTTONS:
+        extra_note = (
+            f"\n_(Menunjukkan {MAX_SUBFOLDER_BUTTONS} daripada {len(subfolders)} subfolder; "
+            f"**Muat Turun Semua** tetap memuat turun semua subfolder)_"
+        )
     prompt = await message.reply_text(
         f"📂 **Pilih folder atau mod muat turun:**\n\n"
         f"Lokasi: `{folder_display}`\n"
-        f"Kandungan: {len(subfolders)} subfolder, {len(files_here)} fail",
+        f"Kandungan: {len(subfolders)} subfolder, {len(files_here)} fail{extra_note}",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
     
@@ -664,9 +663,9 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
         if not root_items:
             # Last chance: metadata is valid but the listing was not part of the
             # shorturlinfo payload — ask /share/list for the root directory.
-            print("[TB:handler] no root items in metadata — retrying via short_url_list")
+            print("[TB:handler] no root items in metadata — retrying via short_url_list_all")
             await safe_edit(status_msg, "🔍 Membaca senarai fail…")
-            listing = await tb.short_url_list(surl, "", share_host=share_host)
+            listing = await tb.short_url_list_all(surl, "", share_host=share_host)
             if listing and listing.get("errno") == 0:
                 root_items = listing.get("list") or listing.get("file_list") or []
         if not root_items:
@@ -699,88 +698,111 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
             except Exception:
                 pass
 
-        # Use the robust multi-layer transfer method (6-layer bypass)
-        transfer_result = await tb.share_transfer_robust(
-            share_id, from_uk, root_fs_ids, temp_folder,
-            on_status=_transfer_status,
-        )
-        print(f"[TB:handler] share_transfer_robust result: {transfer_result}")
+        # Transfer in batches of 100 so very large root shares (>100 items)
+        # do not exceed TeraBox per-request limits, while <=100 items run in
+        # a single transfer call just as before.
+        TRANSFER_BATCH_SIZE = 100
+        total_batches = (len(root_fs_ids) + TRANSFER_BATCH_SIZE - 1) // TRANSFER_BATCH_SIZE
 
-        # Handle errno=400141 with batch-split retry: transfer files one at a time
-        # Now with random jitter delays and robust method per-file
-        if (transfer_result and transfer_result.get("errno") == 400141
-                and transfer_result.get("_retry_split") and len(root_fs_ids) > 1):
-            print(f"[TB:handler] errno=400141 with split hint, retrying {len(root_fs_ids)} files individually with jitter")
-            await safe_edit(status_msg, 
-                f"⚠️ Pemindahan pukal gagal, mencuba satu per satu ({root_count} fail)…"
-            )
-            split_ok = True
-            for idx_single, single_fid in enumerate(root_fs_ids, 1):
-                await safe_edit(status_msg, 
-                    f"➡️ Memindahkan fail {idx_single}/{root_count}…"
-                )
-                # Use robust method for each individual file too
-                single_result = await tb.share_transfer_robust(
-                    share_id, from_uk, [single_fid], temp_folder,
-                    on_status=_transfer_status,
-                )
-                single_errno = single_result.get("errno", -1) if single_result else -1
-                print(f"[TB:handler] single transfer fs_id={single_fid}: errno={single_errno}")
-                if single_errno not in (0, 12):
-                    print(f"[TB:handler] single transfer failed: {single_result}")
-                    split_ok = False
-                    break
-                # Random jitter 3-8s between individual transfers to avoid rate limiting
-                jitter = 3 + random.uniform(0, 5)
-                print(f"[TB:handler] split jitter: {jitter:.1f}s before next file")
-                await asyncio.sleep(jitter)
-            if split_ok:
-                transfer_result = {"errno": 0, "_split": True}
-            # If split failed, fall through to the error check below
-
-        if not transfer_result or transfer_result.get("errno", -1) != 0:
-            errno = transfer_result.get("errno") if transfer_result else "?"
-            extra = transfer_result.get("task_id", "") if transfer_result else ""
-            # errno=12 means "already exists" — that's OK, continue
-            if transfer_result and transfer_result.get("errno") == 12:
-                print(f"[TB:handler] share_transfer errno=12 (already exists), continuing")
-            else:
-                await safe_edit(status_msg, 
-                    f"❌ Gagal memindahkan fail. (errno={errno}) {extra}"
-                )
+        for batch_idx in range(total_batches):
+            if is_cancelled(user_id):
+                await safe_edit(status_msg, "\ud83d\udeab **Proses dibatalkan!**\n\n\ud83d\udcbe Folder sementara sedang dibersihkan...")
                 return
 
-        # 4. Wait for async transfer task to complete, then list files
-        task_id = transfer_result.get("task_id") if transfer_result else None
-        if task_id:
-            await safe_edit(status_msg, "⏳ Menunggu pemindahan selesai…")
-            print(f"[TB:handler] async task_id={task_id}, polling…")
-            for poll_i in range(60):                       # max ~120 s
-                # Check for cancellation during polling
-                if is_cancelled(user_id):
-                    await safe_edit(status_msg, "\ud83d\udeab **Proses dibatalkan!**\n\n\ud83d\udcbe Folder sementara sedang dibersihkan...")
+            batch_start = batch_idx * TRANSFER_BATCH_SIZE
+            batch_ids = root_fs_ids[batch_start : batch_start + TRANSFER_BATCH_SIZE]
+            if total_batches > 1:
+                await safe_edit(
+                    status_msg,
+                    f"➡️ Memindahkan kumpulan {batch_idx + 1}/{total_batches} "
+                    f"({len(batch_ids)} daripada {root_count} item)…",
+                )
+
+            # Use the robust multi-layer transfer method (6-layer bypass)
+            transfer_result = await tb.share_transfer_robust(
+                share_id, from_uk, batch_ids, temp_folder,
+                on_status=_transfer_status,
+            )
+            print(f"[TB:handler] share_transfer_robust result (batch {batch_idx + 1}/{total_batches}): {transfer_result}")
+
+            # Handle errno=400141 with batch-split retry: transfer files one at a time
+            # Now with random jitter delays and robust method per-file
+            if (transfer_result and transfer_result.get("errno") == 400141
+                    and transfer_result.get("_retry_split") and len(batch_ids) > 1):
+                print(f"[TB:handler] errno=400141 with split hint, retrying {len(batch_ids)} files individually with jitter")
+                await safe_edit(status_msg, 
+                    f"⚠️ Pemindahan pukal gagal, mencuba satu per satu ({len(batch_ids)} fail)…"
+                )
+                split_ok = True
+                for idx_single, single_fid in enumerate(batch_ids, 1):
+                    if is_cancelled(user_id):
+                        await safe_edit(status_msg, "\ud83d\udeab **Proses dibatalkan!**\n\n\ud83d\udcbe Folder sementara sedang dibersihkan...")
+                        return
+                    await safe_edit(status_msg, 
+                        f"➡️ Memindahkan fail {batch_start + idx_single}/{root_count}…"
+                    )
+                    # Use robust method for each individual file too
+                    single_result = await tb.share_transfer_robust(
+                        share_id, from_uk, [single_fid], temp_folder,
+                        on_status=_transfer_status,
+                    )
+                    single_errno = single_result.get("errno", -1) if single_result else -1
+                    print(f"[TB:handler] single transfer fs_id={single_fid}: errno={single_errno}")
+                    if single_errno not in (0, 12):
+                        print(f"[TB:handler] single transfer failed: {single_result}")
+                        split_ok = False
+                        break
+                    # Random jitter 3-8s between individual transfers to avoid rate limiting
+                    jitter = 3 + random.uniform(0, 5)
+                    print(f"[TB:handler] split jitter: {jitter:.1f}s before next file")
+                    await asyncio.sleep(jitter)
+                if split_ok:
+                    transfer_result = {"errno": 0, "_split": True}
+                # If split failed, fall through to the error check below
+
+            if not transfer_result or transfer_result.get("errno", -1) != 0:
+                errno = transfer_result.get("errno") if transfer_result else "?"
+                extra = transfer_result.get("task_id", "") if transfer_result else ""
+                # errno=12 means "already exists" — that's OK, continue
+                if transfer_result and transfer_result.get("errno") == 12:
+                    print(f"[TB:handler] share_transfer errno=12 (already exists), continuing")
+                else:
+                    await safe_edit(status_msg, 
+                        f"❌ Gagal memindahkan fail. (errno={errno}) {extra}"
+                    )
                     return
 
-                await asyncio.sleep(2)
-                task_resp = await tb.query_share_task(str(task_id))
-                if task_resp:
-                    t_status = task_resp.get("status", -1)
-                    t_errno  = task_resp.get("errno", -1)
-                    print(f"[TB:handler] task poll #{poll_i+1}: status={t_status} errno={t_errno}")
-                    # API returns status as string "success"/"failed" or int 2/3
-                    done = (
-                        t_status in (2, "success")
-                        or (t_status == -1 and t_errno == 0)
-                    )
-                    if done:
-                        print(f"[TB:handler] task completed on poll #{poll_i+1}")
-                        break
-                    if t_status in (3, "failed"):
-                        print(f"[TB:handler] task FAILED: {task_resp}")
-                        await safe_edit(status_msg, "❌ Pemindahan gagal di sisi TeraBox.")
+            # 4. Wait for async transfer task to complete, then list files
+            task_id = transfer_result.get("task_id") if transfer_result else None
+            if task_id:
+                await safe_edit(status_msg, "⏳ Menunggu pemindahan selesai…")
+                print(f"[TB:handler] async task_id={task_id}, polling…")
+                for poll_i in range(60):                       # max ~120 s
+                    # Check for cancellation during polling
+                    if is_cancelled(user_id):
+                        await safe_edit(status_msg, "\ud83d\udeab **Proses dibatalkan!**\n\n\ud83d\udcbe Folder sementara sedang dibersihkan...")
                         return
-            else:
-                print("[TB:handler] task polling timed out after 120s")
+
+                    await asyncio.sleep(2)
+                    task_resp = await tb.query_share_task(str(task_id))
+                    if task_resp:
+                        t_status = task_resp.get("status", -1)
+                        t_errno  = task_resp.get("errno", -1)
+                        print(f"[TB:handler] task poll #{poll_i+1}: status={t_status} errno={t_errno}")
+                        # API returns status as string "success"/"failed" or int 2/3
+                        done = (
+                            t_status in (2, "success")
+                            or (t_status == -1 and t_errno == 0)
+                        )
+                        if done:
+                            print(f"[TB:handler] task completed on poll #{poll_i+1}")
+                            break
+                        if t_status in (3, "failed"):
+                            print(f"[TB:handler] task FAILED: {task_resp}")
+                            await safe_edit(status_msg, "❌ Pemindahan gagal di sisi TeraBox.")
+                            return
+                else:
+                    print("[TB:handler] task polling timed out after 120s")
 
         # Give TeraBox a moment to finalise the listing
         await asyncio.sleep(1)

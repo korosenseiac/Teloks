@@ -158,6 +158,80 @@ def _find_json_object(text: str, start: int) -> Optional[str]:
     return None
 
 
+def _entry_dedup_key(item: Dict[str, Any]) -> Optional[str]:
+    """Return a stable deduplication key for a TeraBox file/folder entry."""
+    if not isinstance(item, dict):
+        return None
+    fs_id = item.get("fs_id")
+    if fs_id is not None and str(fs_id).strip() != "":
+        return f"id:{fs_id}"
+    path = item.get("path")
+    if path is not None and str(path).strip() != "":
+        return f"path:{path}"
+    name = item.get("server_filename")
+    if name is not None and str(name).strip() != "":
+        return f"name:{name}"
+    return None
+
+
+def _merge_file_items(
+    existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Merge file entry lists preserving order and deduplicating by entry key."""
+    merged: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for source in (existing, incoming):
+        for item in source:
+            key = _entry_dedup_key(item)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            merged.append(item)
+    return merged
+
+
+def _parse_has_more(data: Dict[str, Any]) -> Optional[bool]:
+    """
+    Parse TeraBox's ``has_more`` / ``hasMore`` flag safely.
+
+    Returns ``True``/``False`` when explicitly present, or ``None`` when
+    omitted/unrecognized. Handles string ``"0"``/``"false"`` without falling
+    into Python's ``bool("0") is True`` trap.
+    """
+    if not isinstance(data, dict):
+        return None
+    for key in ("has_more", "hasMore", "hasmore"):
+        if key not in data:
+            continue
+        val = data.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            text = val.strip().lower()
+            if text in ("1", "true", "yes"):
+                return True
+            if text in ("0", "false", "no", ""):
+                return False
+    return None
+
+
+def _surl_variants(surl: str, prefer_no_prefix: bool = False) -> List[str]:
+    """Return deduplicated with-``1`` and without-``1`` share-code variants."""
+    no_prefix = surl[1:] if surl.startswith("1") and len(surl) > 1 else surl
+    with_prefix = surl if surl.startswith("1") else ("1" + surl)
+    ordered = [no_prefix, with_prefix] if prefer_no_prefix else [with_prefix, no_prefix]
+    variants: List[str] = []
+    for candidate in ordered:
+        if candidate and candidate not in variants:
+            variants.append(candidate)
+    return variants
+
+
 # ---------------------------------------------------------------------------
 # TeraBoxClient
 # ---------------------------------------------------------------------------
@@ -208,6 +282,8 @@ class TeraBoxClient:
         self._share_id: str = ""
         self._share_sign: str = ""
         self._share_timestamp: str = ""
+        # Cached working (domain, shorturl) pair for paginated /share/list calls
+        self._share_list_working: Optional[Tuple[str, str]] = None
 
     # ---------------------------------------------------------------- helpers
 
@@ -559,6 +635,95 @@ class TeraBoxClient:
         print(f"[TB] short_url_info → all strategies exhausted")
         return last_data or scrape_fallback
 
+    async def _fetch_shorturlinfo_with_jar(
+        self,
+        surl: str,
+        share_host: Optional[str],
+        page: int = 1,
+        num: int = 100,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Query ``/api/shorturlinfo`` using cookies accumulated in ``self._share_jar``.
+
+        Used to obtain ``randsk`` / auth tokens after an SSR scrape and as a
+        paginated fallback when ``/share/list`` fails.
+        """
+        base = f"https://{share_host}" if share_host else self.domain
+        api_domains: List[str] = []
+        for candidate in (
+            self._share_domain,
+            base,
+            *getattr(self, "_scrape_seen_domains", []),
+        ):
+            if candidate and candidate not in api_domains:
+                api_domains.append(candidate)
+
+        cookie_map: Dict[str, str] = {}
+        if self._share_jar:
+            for c in self._share_jar:
+                cookie_map[c.key] = c.value
+        cookie_map.setdefault("lang", "en")
+        cookie_map["ndus"] = self.ndus_token
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
+
+        surl_variants = _surl_variants(surl, prefer_no_prefix=False)
+        last_data: Optional[Dict[str, Any]] = None
+
+        for api_domain in api_domains:
+            for try_surl in surl_variants:
+                params: Dict[str, str] = {
+                    "app_id": "250528",
+                    "shorturl": try_surl,
+                    "root": "1",
+                    "page": str(page),
+                    "num": str(num),
+                }
+                if self.js_token:
+                    params["jsToken"] = self.js_token
+
+                api_url = f"{api_domain}/api/shorturlinfo"
+                print(
+                    f"[TB] _fetch_shorturlinfo_with_jar → GET {api_url} "
+                    f"(surl={try_surl!r} page={page} num={num})"
+                )
+                try:
+                    connector = aiohttp.TCPConnector(ssl=None)
+                    jar = self._share_jar or aiohttp.CookieJar(unsafe=True)
+                    async with aiohttp.ClientSession(
+                        connector=connector,
+                        cookie_jar=jar,
+                    ) as session:
+                        async with session.get(
+                            api_url,
+                            params=params,
+                            headers={
+                                "User-Agent": self.BROWSER_UA,
+                                "Cookie": cookie_str,
+                                "Referer": f"{api_domain}/",
+                                "Accept-Encoding": "identity",
+                            },
+                            allow_redirects=True,
+                            timeout=aiohttp.ClientTimeout(total=20),
+                        ) as resp:
+                            data = await resp.json(content_type=None)
+                            errno = data.get("errno", -1)
+                            items_len = len(data.get("list") or data.get("file_list") or [])
+                            print(
+                                f"[TB] _fetch_shorturlinfo_with_jar ← HTTP {resp.status} "
+                                f"| errno={errno} | files={items_len} | page={page}"
+                            )
+                            last_data = data
+                            if errno == 0 and (
+                                _is_valid_id(data.get("shareid"))
+                                or (page > 1 and items_len > 0)
+                            ):
+                                self._apply_randsk(data)
+                                return data
+                except Exception as e:
+                    print(f"[TB] _fetch_shorturlinfo_with_jar error ({api_domain}): {e}")
+
+        return last_data
+
     async def _complete_share_info(
         self,
         info: Dict[str, Any],
@@ -566,41 +731,110 @@ class TeraBoxClient:
         share_host: Optional[str],
     ) -> Dict[str, Any]:
         """
-        Ensure the payload actually carries a usable root file list.
+        Ensure the payload carries the *complete* root file list.
 
-        ``/api/shorturlinfo`` returns the share *metadata*
-        (shareid/uk/sign/timestamp/randsk) while the root listing is served
-        by ``/share/list``.  Without this step the handler would receive
-        ``errno=0`` with an empty ``file_list`` — i.e. the misleading
-        "no files in this link" case.
+        ``/api/shorturlinfo`` may return metadata only, and TeraBox SSR pages
+        commonly truncate ``shareFiles`` to the first page (e.g., 17–20 items)
+        even when the share root contains 60+ files.  This step paginates
+        ``/share/list`` (with ``/api/shorturlinfo`` fallback) and merges all
+        discovered root entries without ever discarding items already parsed.
         """
-        items = info.get("file_list") or info.get("list") or []
-        if items:
+        items: List[Dict[str, Any]] = list(info.get("file_list") or info.get("list") or [])
+        raw_total = info.get("files_total")
+        try:
+            files_total = int(raw_total) if raw_total is not None and str(raw_total).strip().isdigit() else 0
+        except (TypeError, ValueError):
+            files_total = 0
+        has_more = _parse_has_more(info)
+        from_ssr = bool(info.get("_from_ssr"))
+
+        needs_more = (
+            (not items)
+            or (has_more is True)
+            or (files_total > len(items))
+            or (from_ssr and len(items) >= 10)
+            or (not from_ssr and has_more is None and len(items) >= 15)
+        )
+
+        if not needs_more:
             info["file_list"] = items
             return info
 
         # /share/list keys on the owner uk.  Without it the request can only
         # come back errno=105 ("share not found"), so don't waste the round
-        # trips — the handler will surface an "incomplete metadata" error.
+        # trips — preserve any existing items and return.
         if not _is_valid_id(self._share_uk):
             print(
                 "[TB] _complete_share_info → owner uk is missing/placeholder; "
                 "skipping /share/list"
             )
+            info["file_list"] = items
             return info
 
-        # /s/ codes always carry the 1-char type prefix (see _scrape_one_domain).
-        prefix_surl = surl if surl.startswith("1") else ("1" + surl)
-        print("[TB] _complete_share_info → metadata only, fetching root list via short_url_list")
-        listing = await self.short_url_list(prefix_surl, "", share_host=share_host)
-        if listing and listing.get("errno") == 0:
-            items = listing.get("list") or listing.get("file_list") or []
-            if items:
-                info["list"] = items
-                info["file_list"] = items
-                print(f"[TB] _complete_share_info → got {len(items)} root item(s)")
-                return info
-        print("[TB] _complete_share_info → share/list returned no items")
+        print(
+            f"[TB] _complete_share_info → completing root list "
+            f"(have={len(items)}, files_total={files_total}, has_more={has_more}, from_ssr={from_ssr})"
+        )
+
+        # If we came from SSR without randsk, hit /api/shorturlinfo first with
+        # the warmed jar to acquire randsk/sign/timestamp and any page-1 items.
+        fetched_su_page1 = False
+        if not self._randsk:
+            fetched_su_page1 = True
+            su_resp = await self._fetch_shorturlinfo_with_jar(
+                surl, share_host, page=1, num=100
+            )
+            if su_resp and su_resp.get("errno") == 0:
+                su_items = su_resp.get("list") or su_resp.get("file_list") or []
+                if su_items:
+                    items = _merge_file_items(items, su_items)
+                    print(
+                        f"[TB] _complete_share_info → after shorturlinfo page 1: "
+                        f"{len(items)} item(s)"
+                    )
+
+        # Primary paginated listing via /share/list
+        listing = await self.short_url_list_all(surl, "", share_host=share_host)
+        share_list_ok = bool(listing and listing.get("errno") == 0)
+        if share_list_ok:
+            listed_items = listing.get("list") or listing.get("file_list") or []
+            if listed_items:
+                items = _merge_file_items(items, listed_items)
+                print(
+                    f"[TB] _complete_share_info → after short_url_list_all: "
+                    f"{len(items)} root item(s)"
+                )
+
+        # Fallback: if /share/list failed and we still suspect truncation,
+        # paginate /api/shorturlinfo directly.
+        if (not share_list_ok) and (
+            files_total > len(items) or has_more is True or len(items) >= 15
+        ):
+            start_page = 2 if fetched_su_page1 else 1
+            for page in range(start_page, 201):
+                su_page = await self._fetch_shorturlinfo_with_jar(
+                    surl, share_host, page=page, num=100
+                )
+                if not su_page or su_page.get("errno") != 0:
+                    break
+                page_items = su_page.get("list") or su_page.get("file_list") or []
+                if not page_items:
+                    break
+                before = len(items)
+                items = _merge_file_items(items, page_items)
+                if len(items) == before:
+                    break
+                if _parse_has_more(su_page) is False:
+                    break
+            print(
+                f"[TB] _complete_share_info → after shorturlinfo pagination fallback: "
+                f"{len(items)} root item(s)"
+            )
+
+        info["list"] = items
+        info["file_list"] = items
+        if not items:
+            print("[TB] _complete_share_info → share/list returned no items")
         return info
 
     def reset_share_state(self) -> None:
@@ -620,6 +854,7 @@ class TeraBoxClient:
         self._share_jar = None
         self._share_domain = ""
         self._scrape_seen_domains = []
+        self._share_list_working = None
 
     def _apply_randsk(self, data: Dict[str, Any]) -> None:
         """Extract share auth tokens from an API response and store them."""
@@ -913,6 +1148,7 @@ class TeraBoxClient:
             """Return *payload* only when it has a real shareid and owner uk."""
             if _is_valid_id(payload.get("shareid")) and _is_valid_id(payload.get("uk")):
                 payload["_meta_only"] = not payload.get("file_list")
+                payload["_from_ssr"] = True
                 return payload
             return None
 
@@ -954,13 +1190,31 @@ class TeraBoxClient:
                     result["timestamp"] = str(share.get("timestamp") or "")
                     result["file_list"] = file_list
 
+                    randsk = (
+                        share.get("randsk")
+                        or (parent or {}).get("randsk")
+                        or share.get("sekey")
+                        or ""
+                    )
+                    if randsk:
+                        result["randsk"] = str(randsk)
+
+                    hm = _parse_has_more(parent or {})
+                    if hm is None:
+                        hm = _parse_has_more(share)
+                    if hm is not None:
+                        result["has_more"] = hm
+
                     print(
                         f"[TB]   shareInfo → shareid={result['shareid']} "
                         f"uk={result['uk']} files={len(file_list)}"
                     )
                     total = share.get("filesTotal")
-                    if total is not None and file_list and _is_valid_id(total):
-                        if int(total) != len(file_list):
+                    if total is None and parent:
+                        total = parent.get("filesTotal")
+                    if total is not None and _is_valid_id(total):
+                        result["files_total"] = int(total)
+                        if file_list and int(total) != len(file_list):
                             print(
                                 f"[TB]   WARNING: shareInfo.filesTotal={total} but "
                                 f"SSR listed {len(file_list)} entry/entries — "
@@ -1156,10 +1410,10 @@ class TeraBoxClient:
 
     async def short_url_list(
         self, surl: str, remote_dir: str = "", page: int = 1,
-        share_host: Optional[str] = None,
+        num: int = 100, share_host: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        List files in a TeraBox share.
+        List a single page of files in a TeraBox share.
 
         In the browser, JavaScript sets  TSID = decodeURIComponent(randsk)
         and then share/list is called with  sekey = <same decoded randsk>.
@@ -1188,51 +1442,68 @@ class TeraBoxClient:
             cookie_map["TSID"] = decoded_randsk
         cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
 
-        # Build query params
-        params: Dict[str, str] = {
-            "app_id": "250528",
-            "web": "1",
-            "channel": "dubox",
-            "clienttype": "0",
-            "shorturl": surl,
-            "by": "name",
-            "order": "asc",
-            "num": "20000",
-            "dir": remote_dir,
-            "page": str(page),
-        }
-        if self.js_token:
-            params["jsToken"] = self.js_token
-        if not remote_dir:
-            params["root"] = "1"
-        if self._share_uk:
-            params["uk"] = self._share_uk
-        if self._share_id:
-            params["shareid"] = self._share_id
-        if self._share_sign:
-            params["sign"] = self._share_sign
-        if self._share_timestamp:
-            params["timestamp"] = self._share_timestamp
-        if decoded_randsk:
-            params["sekey"] = decoded_randsk
+        # Build candidate (domain, shorturl) pairs; try cached working pair first
+        domains_to_try: List[str] = []
+        for candidate in (
+            self._share_domain,
+            base,
+            *getattr(self, "_scrape_seen_domains", []),
+        ):
+            if candidate and candidate not in domains_to_try:
+                domains_to_try.append(candidate)
 
-        print(
-            f"[TB] short_url_list → params: uk={params.get('uk','?')} "
-            f"shareid={params.get('shareid','?')} sign={params.get('sign','?')[:8]}... "
-            f"ts={params.get('timestamp','?')} sekey_len={len(decoded_randsk)} "
-            f"dir={remote_dir!r} | TSID=sekey={'match' if cookie_map.get('TSID') == decoded_randsk else 'MISMATCH!'}"
-        )
+        surl_variants = _surl_variants(surl, prefer_no_prefix=True)
+        surl_no_prefix = surl_variants[0] if surl_variants else surl
 
-        # Try multiple domains
-        domains_to_try = []
-        if self._share_domain:
-            domains_to_try.append(self._share_domain)
-        if base not in domains_to_try:
-            domains_to_try.append(base)
-
+        candidates: List[Tuple[str, str]] = []
+        if self._share_list_working:
+            candidates.append(self._share_list_working)
         for try_base in domains_to_try:
+            for try_surl in surl_variants:
+                pair = (try_base, try_surl)
+                if pair not in candidates:
+                    candidates.append(pair)
+
+        last_data: Optional[Dict[str, Any]] = None
+
+        for try_base, try_surl in candidates:
+            params: Dict[str, str] = {
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "shorturl": try_surl,
+                "by": "name",
+                "order": "asc",
+                "num": str(num),
+                "dir": remote_dir,
+                "page": str(page),
+            }
+            if self.js_token:
+                params["jsToken"] = self.js_token
+            if not remote_dir:
+                params["root"] = "1"
+            if self._share_uk:
+                params["uk"] = self._share_uk
+            if self._share_id:
+                params["shareid"] = self._share_id
+            if self._share_sign:
+                params["sign"] = self._share_sign
+            if self._share_timestamp:
+                params["timestamp"] = self._share_timestamp
+            if decoded_randsk:
+                params["sekey"] = decoded_randsk
+
+            print(
+                f"[TB] short_url_list → params: uk={params.get('uk','?')} "
+                f"shareid={params.get('shareid','?')} sign={params.get('sign','?')[:8]}... "
+                f"ts={params.get('timestamp','?')} sekey_len={len(decoded_randsk)} "
+                f"surl={try_surl!r} dir={remote_dir!r} page={page} num={num} "
+                f"| TSID=sekey={'match' if cookie_map.get('TSID') == decoded_randsk else 'MISMATCH!'}"
+            )
+
             url = f"{try_base}/share/list?" + urllib.parse.urlencode(params)
-            print(f"[TB] short_url_list → GET {try_base}/share/list (dir={remote_dir!r})")
+            print(f"[TB] short_url_list → GET {try_base}/share/list (dir={remote_dir!r} page={page})")
             try:
                 connector = aiohttp.TCPConnector(ssl=None)
                 jar = self._share_jar or aiohttp.CookieJar(unsafe=True)
@@ -1246,25 +1517,89 @@ class TeraBoxClient:
                             "User-Agent": browser_ua,
                             "Accept-Encoding": "identity",
                             "Cookie": cookie_str,
-                            "Referer": try_base + "/",
+                            "Referer": f"{try_base}/sharing/link?surl={surl_no_prefix}",
                         },
                         allow_redirects=True,
                         timeout=aiohttp.ClientTimeout(total=20),
                     ) as resp:
                         data = await resp.json(content_type=None)
+                        last_data = data
                         errno = data.get("errno", -1)
                         file_count = len(data.get("list", []))
                         final = f"{resp.url.scheme}://{resp.url.host}"
-                        print(f"[TB] short_url_list ← HTTP {resp.status} | errno={errno} | files={file_count} | final={final}")
+                        print(
+                            f"[TB] short_url_list ← HTTP {resp.status} | errno={errno} "
+                            f"| files={file_count} | page={page} | has_more={data.get('has_more')} "
+                            f"| final={final}"
+                        )
                         if errno == 0:
+                            self._share_list_working = (try_base, try_surl)
                             return data
                         print(f"[TB] short_url_list → errno={errno} body={data}")
-                        print(f"[TB] short_url_list → trying next domain...")
             except Exception as e:
-                print(f"[TB] short_url_list error ({try_base}): {e}")
+                print(f"[TB] short_url_list error ({try_base}, surl={try_surl!r}): {e}")
 
-        print(f"[TB] short_url_list → all domains failed")
-        return data if 'data' in dir() else None
+        print("[TB] short_url_list → all domain/surl candidates failed")
+        return last_data
+
+    async def short_url_list_all(
+        self,
+        surl: str,
+        remote_dir: str = "",
+        num: int = 100,
+        share_host: Optional[str] = None,
+        max_pages: int = 200,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Paginate through ALL pages of ``/share/list`` for a share directory.
+
+        Never stops early solely because ``len(page_items) < num`` when
+        ``has_more`` is omitted — TeraBox can silently cap per-page items
+        (e.g. to 17 or 20).  Terminates cleanly on an empty page, zero new
+        deduplicated entries, or an explicit ``has_more == False``.
+        """
+        all_items: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        last_resp: Optional[Dict[str, Any]] = None
+
+        for page in range(1, max_pages + 1):
+            resp = await self.short_url_list(
+                surl,
+                remote_dir=remote_dir,
+                page=page,
+                num=num,
+                share_host=share_host,
+            )
+            if not resp or resp.get("errno", -1) != 0:
+                if page == 1:
+                    return resp
+                break
+
+            last_resp = resp
+            page_items = resp.get("list") or resp.get("file_list") or []
+            if not page_items:
+                break
+
+            new_count = 0
+            for item in page_items:
+                key = _entry_dedup_key(item)
+                if key is not None:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                all_items.append(item)
+                new_count += 1
+
+            # Guard against endpoints that ignore `page` and repeat page 1
+            if new_count == 0:
+                break
+
+            if _parse_has_more(resp) is False:
+                break
+
+        if last_resp is None:
+            return None
+        return {**last_resp, "errno": 0, "list": all_items, "file_list": all_items}
 
     # -------------------------------------------------------- share_transfer
 
@@ -1803,50 +2138,115 @@ class TeraBoxClient:
     # -------------------------------------------------------------- get_remote_dir
 
     async def get_remote_dir(
-        self, remote_dir: str, page: int = 1
+        self, remote_dir: str, page: int = 1, num: int = 100
     ) -> Optional[Dict[str, Any]]:
         """
-        List files inside one of your own TeraBox directories.
+        List a single page of files inside one of your own TeraBox directories.
         Mirrors TeraBoxApp#getRemoteDir (lines 1230–1263 of api.js).
         """
-        params = urllib.parse.urlencode(
-            {
-                "app_id": "250528",
-                "web": "1",
-                "channel": "dubox",
-                "clienttype": "0",
-                "jsToken": self.js_token,
-                "bdstoken": self.bds_token,
-            }
-        )
-        url = f"{self.domain}/api/list?{params}"
         body = urllib.parse.urlencode(
             {
                 "order": "name",
                 "desc": "0",
                 "dir": remote_dir,
-                "num": "20000",
+                "num": str(num),
                 "page": str(page),
                 "showempty": "0",
                 "thumb": "1",
             }
         )
-        print(f"[TB] get_remote_dir → POST {url}  (dir={remote_dir})")
-        try:
-            async with self._session_for() as session:
-                async with session.post(
-                    url,
-                    data=body,
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    data = await resp.json(content_type=None)
-                    file_count = len(data.get("list", []))
-                    print(f"[TB] get_remote_dir ← HTTP {resp.status} | errno={data.get('errno')} | files={file_count}")
-                    return data
-        except Exception as e:
-            print(f"[TB] get_remote_dir error: {e}")
+
+        for attempt in range(2):
+            if not self.js_token or not self.bds_token or attempt > 0:
+                await self.update_app_data()
+
+            params = urllib.parse.urlencode(
+                {
+                    "app_id": "250528",
+                    "web": "1",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "jsToken": self.js_token,
+                    "bdstoken": self.bds_token,
+                }
+            )
+            url = f"{self.domain}/api/list?{params}"
+            print(f"[TB] get_remote_dir → POST {url}  (dir={remote_dir} page={page} num={num})")
+            try:
+                async with self._session_for() as session:
+                    async with session.post(
+                        url,
+                        data=body,
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        timeout=aiohttp.ClientTimeout(total=20),
+                    ) as resp:
+                        data = await resp.json(content_type=None)
+                        errno = data.get("errno", -1)
+                        file_count = len(data.get("list", []))
+                        print(
+                            f"[TB] get_remote_dir ← HTTP {resp.status} | errno={errno} "
+                            f"| files={file_count} | page={page} | num={num} "
+                            f"| has_more={data.get('has_more')}"
+                        )
+                        if errno in (-6, 400810) and attempt == 0:
+                            print(f"[TB] get_remote_dir: errno={errno}, refreshing tokens and retrying once")
+                            self.js_token = ""
+                            self.bds_token = ""
+                            continue
+                        return data
+            except Exception as e:
+                print(f"[TB] get_remote_dir error (attempt={attempt+1}): {e}")
+                if attempt == 1:
+                    return None
+        return None
+
+    async def get_remote_dir_all(
+        self, remote_dir: str, num: int = 100, max_pages: int = 500
+    ) -> Optional[Dict[str, Any]]:
+        """
+        List ALL entries inside one of your own TeraBox directories across all pages.
+
+        TeraBox ``/api/list`` frequently omits ``has_more`` and may silently cap
+        the per-page count below ``num``.  This method keeps fetching subsequent
+        pages until an empty list, zero new deduplicated entries, or an explicit
+        ``has_more == False`` is returned.
+        """
+        all_entries: List[Dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        last_resp: Optional[Dict[str, Any]] = None
+
+        for page in range(1, max_pages + 1):
+            result = await self.get_remote_dir(remote_dir, page=page, num=num)
+            if not result or result.get("errno", -1) != 0:
+                if page == 1:
+                    return result
+                break
+
+            last_resp = result
+            entries = result.get("list") or []
+            if not entries:
+                break
+
+            new_count = 0
+            for entry in entries:
+                key = _entry_dedup_key(entry)
+                if key is not None:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                all_entries.append(entry)
+                new_count += 1
+
+            # Guard against endpoints that ignore `page` and repeat page 1
+            if new_count == 0:
+                break
+
+            if _parse_has_more(result) is False:
+                break
+
+        if last_resp is None:
             return None
+        return {**last_resp, "errno": 0, "list": all_entries}
 
     # ----------------------------------------------------------- get_home_info
 
