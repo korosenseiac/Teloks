@@ -169,12 +169,6 @@ API_HASH=your_api_hash_here
 # Bot Token (get from @BotFather)
 BOT_TOKEN=your_bot_token_here
 
-# MongoDB Atlas URI (get from MongoDB Atlas dashboard)
-MONGO_URI=mongodb+srv://username:password@cluster.xxxxx.mongodb.net/telegram_forwarder?retryWrites=true&w=majority
-
-# Backup Group ID (the private group for storage)
-BACKUP_GROUP_ID=-1001234567890
-
 # Owner Telegram ID
 OWNER_ID=your_telegram_id_here
 
@@ -474,6 +468,7 @@ case "$1" in
         # Restore preserved files from backup
         sudo cp $BACKUP_DIR/.env $BOT_DIR/.env 2>/dev/null || true
         sudo cp $BACKUP_DIR/*.session $BOT_DIR/ 2>/dev/null || true
+        sudo cp -r $BACKUP_DIR/sessions $BOT_DIR/ 2>/dev/null || true
         sudo chown -R botuser:botuser $BOT_DIR
         echo "Code updated to latest version."
         echo ""

@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 
-os.environ.setdefault("MONGO_URI", "mongodb://127.0.0.1:27017/telegram_forwarder_test")
 os.environ.setdefault("API_ID", "12345")
 os.environ.setdefault("API_HASH", "0123456789abcdef0123456789abcdef")
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN_DO_NOT_USE")
@@ -1206,7 +1205,6 @@ class TestHlsWarpIntegration(unittest.IsolatedAsyncioTestCase):
              patch.object(bot_main, "release_process") as mock_release, \
              patch.object(bot_main, "is_cancelled", return_value=False), \
              patch.object(handler_mod, "_load_custom_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(handler_mod, "_call_download_hls", new=AsyncMock(side_effect=warp_err)), \
              patch.object(handler_mod, "safe_edit", new=AsyncMock()) as mock_edit, \
              patch.object(handler_mod, "clear_reply_markup", new=AsyncMock()):
@@ -1807,14 +1805,11 @@ class TestHls403FixesAndStealth(unittest.IsolatedAsyncioTestCase):
              patch.object(bot_main, "release_process") as mock_release, \
              patch.object(bot_main, "is_cancelled", return_value=False), \
              patch.object(handler_mod, "_load_custom_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(handler_mod, "_call_download_hls", side_effect=fake_call_dl), \
              patch.object(handler_mod, "_resolve_page_manifest", new=AsyncMock(return_value=re_resolved)) as mock_resolve, \
              patch.object(handler_mod, "_get_video_metadata", new=AsyncMock(return_value={"duration": 2, "width": 160, "height": 120})), \
              patch.object(handler_mod, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_upload_file_to_backup", new=AsyncMock(return_value=(99, False))), \
-             patch.object(handler_mod, "_send_to_user", new=AsyncMock(return_value=True)), \
-             patch.object(handler_mod, "log_forward", new=AsyncMock()), \
+             patch.object(handler_mod, "_upload_media_for_user", new=AsyncMock(return_value=(MagicMock(), False))), \
              patch.object(handler_mod, "safe_edit", new=AsyncMock()), \
              patch.object(handler_mod, "clear_reply_markup", new=AsyncMock()):
             await handler_mod.process_hls_download(
@@ -1843,7 +1838,6 @@ class TestHls403FixesAndStealth(unittest.IsolatedAsyncioTestCase):
              patch.object(bot_main, "release_process"), \
              patch.object(bot_main, "is_cancelled", return_value=False), \
              patch.object(handler_mod, "_load_custom_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(handler_mod, "_call_download_hls", new=AsyncMock(return_value=always_403)) as mock_dl_403, \
              patch.object(handler_mod, "_resolve_page_manifest", new=AsyncMock(return_value=re_resolved)) as mock_res_once, \
              patch.object(handler_mod, "is_proxy_enabled_async", new=AsyncMock(return_value=True)), \
@@ -2930,14 +2924,11 @@ class TestUniversalHlsUpgrade(unittest.IsolatedAsyncioTestCase):
              patch.object(bot_main, "release_process"), \
              patch.object(bot_main, "is_cancelled", return_value=False), \
              patch.object(handler_mod, "_load_custom_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(handler_mod, "_call_download_hls", side_effect=fake_dl), \
              patch.object(handler_mod, "_resolve_page_manifest", new=AsyncMock(return_value=yt_hit)) as mock_re, \
              patch.object(handler_mod, "_get_video_metadata", new=AsyncMock(return_value={"duration": 2, "width": 160, "height": 120})), \
              patch.object(handler_mod, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(handler_mod, "_upload_file_to_backup", new=AsyncMock(return_value=(77, False))), \
-             patch.object(handler_mod, "_send_to_user", new=AsyncMock(return_value=True)), \
-             patch.object(handler_mod, "log_forward", new=AsyncMock()), \
+             patch.object(handler_mod, "_upload_media_for_user", new=AsyncMock(return_value=(MagicMock(), False))), \
              patch.object(handler_mod, "safe_edit", new=AsyncMock()), \
              patch.object(handler_mod, "clear_reply_markup", new=AsyncMock()):
             await handler_mod.process_hls_download(

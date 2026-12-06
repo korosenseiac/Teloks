@@ -1,8 +1,8 @@
 from pyrogram import Client, filters
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from pyrogram.errors import SessionPasswordNeeded, PhoneCodeInvalid, PasswordHashInvalid, PhoneCodeExpired
-from app.bot.states import user_login_states, LoginStep, user_profile_states, ProfileStep
-from app.database.db import save_user_session, get_user_session, save_user_profile, get_user_profile
+from app.bot.states import user_login_states, LoginStep
+from app.bot.session_store import save_user_session, get_user_session
 import asyncio
 
 # We need a way to keep track of the temporary client for each user during login
@@ -13,15 +13,6 @@ def get_cancel_keyboard():
     """Get keyboard with just a cancel button."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel_login")]
-    ])
-
-def get_gender_keyboard():
-    """Get keyboard for gender selection."""
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-            InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-        ]
     ])
 
 def get_login_keyboard():
@@ -466,8 +457,14 @@ async def finalize_login(user_id, message, temp_client, state):
     
     await cleanup_login(user_id)
     
-    # Start profile setup
-    await start_profile_setup(user_id, message)
+    await message.reply_text(
+        "✅ **Login Berjaya!**\n\n"
+        "Dah boleh start guna bot ni.\n\n"
+        "**Cara guna:**\n"
+        "Copy dan paste mesej link dari private channel/group. Contohnya:\n"
+        "`https://t.me/c/1234567890/123`",
+        reply_markup=get_main_menu_keyboard(is_logged_in=True)
+    )
 
 async def cleanup_login(user_id):
     if user_id in temp_clients:
@@ -475,90 +472,3 @@ async def cleanup_login(user_id):
         del temp_clients[user_id]
     if user_id in user_login_states:
         del user_login_states[user_id]
-
-# ========== Profile Setup Functions ==========
-
-async def start_profile_setup(user_id, message):
-    """Start the profile setup process (gender, then age)."""
-    user_profile_states[user_id] = {
-        "step": ProfileStep.ASK_GENDER,
-        "data": {}
-    }
-    
-    await message.reply_text(
-        "✅ **Login Berjaya!**\n\n"
-        "Sebelum guna bot ni, sila set profile anda.\n\n"
-        "👇 **Pilih jantina anda:**",
-        reply_markup=get_gender_keyboard()
-    )
-
-async def handle_profile_callback(client: Client, callback_query: CallbackQuery):
-    """Handle profile setup callbacks (gender selection)."""
-    user_id = callback_query.from_user.id
-    state = user_profile_states.get(user_id)
-    
-    if not state:
-        await callback_query.answer("Sesi tamat. Sila login semula.", show_alert=True)
-        return
-    
-    data = callback_query.data
-    
-    if data.startswith("profile_gender_"):
-        gender = data.replace("profile_gender_", "")
-        state["data"]["gender"] = gender
-        state["step"] = ProfileStep.ASK_AGE
-        
-        await callback_query.answer(f"Jantina: {gender.capitalize()}")
-        await callback_query.message.edit_text(
-            f"✅ **Jantina:** {gender.capitalize()}\n\n"
-            "👇 **Sekarang, masukkan umur anda (10-100):**\n"
-            "Hantar sebagai mesej teks."
-        )
-
-async def handle_profile_age_message(client: Client, message: Message):
-    """Handle age input from user during profile setup."""
-    user_id = message.from_user.id
-    state = user_profile_states.get(user_id)
-    
-    if not state or state["step"] != ProfileStep.ASK_AGE:
-        return False  # Not handling profile age
-    
-    text = message.text.strip()
-    
-    # Validate age
-    if not text.isdigit():
-        await message.reply_text(
-            "⚠️ **Umur mesti nombor!**\n\n"
-            "Sila masukkan nombor antara 10-100."
-        )
-        return True
-    
-    age = int(text)
-    if age < 10 or age > 100:
-        await message.reply_text(
-            "⚠️ **Umur tidak sah!**\n\n"
-            "Sila masukkan nombor antara 10-100."
-        )
-        return True
-    
-    # Save profile
-    gender = state["data"]["gender"]
-    await save_user_profile(user_id, gender, age)
-    
-    # Cleanup state
-    del user_profile_states[user_id]
-    
-    await message.reply_text(
-        "Dah boleh start guna bot ni.\n\n"
-        "**Cara guna:**\n"
-        "Copy dan paste mesej link dari private channel/group. Contohnya:\n"
-        "`https://t.me/c/1234567890/123`",
-        reply_markup=get_main_menu_keyboard(is_logged_in=True)
-    )
-    
-    return True
-
-async def check_user_profile_complete(user_id):
-    """Check if user has completed profile setup (gender and age)."""
-    profile = await get_user_profile(user_id)
-    return profile is not None

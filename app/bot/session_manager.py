@@ -8,7 +8,7 @@ from pyrogram.errors.exceptions.unauthorized_401 import (
     UserDeactivated,
     UserDeactivatedBan,
 )
-from app.database.db import get_user_session, delete_user_session
+from app.bot.session_store import get_user_session, delete_user_session
 
 # Some Pyrogram versions expose UserDeactivatedSanitized under forbidden_403.
 # Import it defensively so we don't crash on older/newer versions.
@@ -46,7 +46,7 @@ class UserClientManager:
 
     async def get_client(self, user_id: int):
         """
-        Retrieves an active client for the user, or starts a new one if it exists in DB.
+        Retrieves an active client for the user, or starts a new one if a saved session exists.
 
         Performs a pre-flight ``get_me()`` after (re)starting a client so that a
         revoked/dead session is detected immediately and the user is told to
@@ -77,9 +77,9 @@ class UserClientManager:
                         await self.invalidate(user_id)
                         return None
                     del self.clients[user_id]
-                    # Fall through to DB lookup below.
+                    # Fall through to session store lookup below.
 
-        # Fetch from DB
+        # Fetch from local session store
         session_data = await get_user_session(user_id)
         if not session_data:
             return None
@@ -120,7 +120,7 @@ class UserClientManager:
         return client
 
     async def invalidate(self, user_id: int):
-        """Stop and evict the cached client, and delete the dead session from DB."""
+        """Stop and evict the cached client, and delete the dead session from local storage."""
         client = self.clients.pop(user_id, None)
         if client is not None:
             try:

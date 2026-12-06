@@ -255,18 +255,10 @@ class TestAria2ClientAndWarpFetch(unittest.IsolatedAsyncioTestCase):
                 await c4.close()
 
     async def test_torrent_handler_fail_fast_without_spawning_aria2(self):
-        # Stub app.database.db if not loaded (no MONGO_URI on dev machine)
-        fake_db = types.ModuleType("app.database.db")
-        fake_db.log_forward = AsyncMock()
-        fake_db.get_user_session = AsyncMock()
-        fake_db.get_user_profile = AsyncMock()
-        fake_db.delete_user_session = AsyncMock()
-
         fake_bot_main = types.ModuleType("app.bot.main")
-        fake_bot_main.get_backup_group_peer = AsyncMock()
         fake_bot_main.is_cancelled = MagicMock(return_value=False)
 
-        with patch.dict(sys.modules, {"app.database.db": fake_db, "app.bot.main": fake_bot_main}):
+        with patch.dict(sys.modules, {"app.bot.main": fake_bot_main}):
             import importlib
             th = importlib.import_module("app.torrent.handler")
 
@@ -299,7 +291,6 @@ class TestAria2ClientAndWarpFetch(unittest.IsolatedAsyncioTestCase):
         fake_aria2.wait_for_download = AsyncMock(side_effect=Aria2Error("aria2 error 19: name resolution failed", code=19))
 
         fake_bot_main = types.ModuleType("app.bot.main")
-        fake_bot_main.get_backup_group_peer = AsyncMock(return_value=MagicMock())
         fake_bot_main.is_cancelled = MagicMock(return_value=False)
 
         with tempfile.TemporaryDirectory() as tmp, \

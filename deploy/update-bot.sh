@@ -148,6 +148,7 @@ if [ "${SKIP_BACKUP_AND_PULL:-0}" != "1" ]; then
     # Restore .env and session files from backup
     cp "$BACKUP_DIR/.env" "$BOT_DIR/.env" 2>/dev/null || true
     cp "$BACKUP_DIR"/*.session "$BOT_DIR"/ 2>/dev/null || true
+    cp -r "$BACKUP_DIR/sessions" "$BOT_DIR"/ 2>/dev/null || true
 
     chown -R botuser:botuser "$BOT_DIR"
     echo -e "${GREEN}[✓]${NC} Code updated to latest version"
@@ -339,6 +340,7 @@ case "$1" in
         # Restore preserved files from backup
         sudo cp $BACKUP_DIR/.env $BOT_DIR/.env 2>/dev/null || true
         sudo cp $BACKUP_DIR/*.session $BOT_DIR/ 2>/dev/null || true
+        sudo cp -r $BACKUP_DIR/sessions $BOT_DIR/ 2>/dev/null || true
         sudo chown -R botuser:botuser $BOT_DIR
         echo "Code updated to latest version."
         echo ""

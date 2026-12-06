@@ -8,7 +8,6 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-os.environ.setdefault("MONGO_URI", "mongodb://127.0.0.1:27017/telegram_forwarder_test")
 os.environ.setdefault("API_ID", "12345")
 os.environ.setdefault("API_HASH", "0123456789abcdef0123456789abcdef")
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_TOKEN_DO_NOT_USE")
@@ -114,8 +113,7 @@ class TestDirectMultiPromptAndRouting(unittest.IsolatedAsyncioTestCase):
         msg, _ = _make_user_message(user_id, text)
 
         with patch.object(direct_handler, "get_user_session", new=AsyncMock(return_value={"session": "ok"})), \
-             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-             patch.object(direct_handler, "get_user_profile", new=AsyncMock(return_value={"gender": "m"})):
+             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())):
             await direct_handler.direct_link_handler(MagicMock(), msg)
 
         self.assertEqual(process_registry.active_count(user_id), 1)
@@ -149,8 +147,7 @@ class TestDirectMultiPromptAndRouting(unittest.IsolatedAsyncioTestCase):
         msg, _ = _make_user_message(user_id, many_urls)
 
         with patch.object(direct_handler, "get_user_session", new=AsyncMock(return_value={"session": "ok"})), \
-             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-             patch.object(direct_handler, "get_user_profile", new=AsyncMock(return_value={"gender": "m"})):
+             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())):
             await direct_handler.direct_link_handler(MagicMock(), msg)
 
         self.assertEqual(process_registry.active_count(user_id), 0)
@@ -263,10 +260,10 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_deliver_to_user_multi_album_vs_single(self):
         uploaded = [
-            (11, "photo", "img1.jpg", 100),
-            (12, "video", "Ep1-tag.mp4", 200),
-            (13, "photo", "img2.jpg", 100),
-            (14, "video", "Ep2-tag.mp4", 200),
+            direct_handler.StagedMedia(raw_media="photo_11", kind="photo", name="img1.jpg", size=100, item_id=11),
+            direct_handler.StagedMedia(raw_media="video_12", kind="video", name="Ep1-tag.mp4", size=200, item_id=12),
+            direct_handler.StagedMedia(raw_media="photo_13", kind="photo", name="img2.jpg", size=100, item_id=13),
+            direct_handler.StagedMedia(raw_media="video_14", kind="video", name="Ep2-tag.mp4", size=200, item_id=14),
         ]
         status_msg = MagicMock()
         status_msg.edit = AsyncMock()
@@ -274,12 +271,15 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
 
         # 1. Album mode (send_single=False)
         bot_album = MagicMock()
-        msg_map = {mid: _make_backup_msg(mid, kind) for mid, kind, _, _ in uploaded}
-        bot_album.get_messages = AsyncMock(side_effect=lambda chat_id, ids: [msg_map[i] for i in ids])
-        bot_album.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
-        bot_album.copy_message = AsyncMock(return_value=MagicMock())
+        album_calls = []
 
-        with patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+        async def fake_album(bot, uid, items, *, captions=None, **kw):
+            album_calls.append((list(items), list(captions) if captions is not None else []))
+            return len(items)
+
+        with patch.object(direct_handler, "send_staged_album", side_effect=fake_album), \
+             patch.object(direct_handler, "send_media_direct", new=AsyncMock(return_value=1)) as mock_single, \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
             sent, total = await direct_handler._deliver_to_user_multi(
                 bot_album, 555, uploaded, status_msg,
@@ -287,23 +287,27 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual((sent, total), (4, 4))
-        self.assertEqual(bot_album.send_media_group.await_count, 2)
-        bot_album.copy_message.assert_not_awaited()
+        self.assertEqual(len(album_calls), 2)
+        mock_single.assert_not_awaited()
 
-        photo_media = bot_album.send_media_group.call_args_list[0].args[1]
-        video_media = bot_album.send_media_group.call_args_list[1].args[1]
-        self.assertTrue(all(isinstance(m, InputMediaPhoto) for m in photo_media))
-        self.assertTrue(all(isinstance(m, InputMediaVideo) for m in video_media))
-        self.assertEqual(video_media[0].caption, "🎬 <b>Ep1</b>")
-        self.assertEqual(video_media[1].caption, "🎬 <b>Ep2</b>")
-        self.assertEqual(video_media[0].parse_mode, ParseMode.HTML)
+        photo_items, photo_caps = album_calls[0]
+        video_items, video_caps = album_calls[1]
+        self.assertEqual([it.kind for it in photo_items], ["photo", "photo"])
+        self.assertEqual(photo_caps, [None, None])
+        self.assertEqual([it.kind for it in video_items], ["video", "video"])
+        self.assertEqual(video_caps, ["🎬 <b>Ep1</b>", "🎬 <b>Ep2</b>"])
 
         # 2. Single mode (send_single=True)
         bot_single = MagicMock()
-        bot_single.send_media_group = AsyncMock()
-        bot_single.copy_message = AsyncMock(return_value=MagicMock())
+        single_calls = []
 
-        with patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+        async def fake_single(bot, target, media, *, caption=None, **kw):
+            single_calls.append((media, caption))
+            return 1
+
+        with patch.object(direct_handler, "send_staged_album", new=AsyncMock(return_value=0)) as mock_album2, \
+             patch.object(direct_handler, "send_media_direct", side_effect=fake_single), \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
             sent_s, total_s = await direct_handler._deliver_to_user_multi(
                 bot_single, 555, uploaded, status_msg,
@@ -311,17 +315,12 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual((sent_s, total_s), (4, 4))
-        bot_single.send_media_group.assert_not_awaited()
-        self.assertEqual(bot_single.copy_message.await_count, 4)
+        mock_album2.assert_not_awaited()
+        self.assertEqual(len(single_calls), 4)
 
         # Verify original order preserved and captions applied to videos only
-        calls = [c.kwargs for c in bot_single.copy_message.call_args_list]
-        self.assertEqual([c["message_id"] for c in calls], [11, 12, 13, 14])
-        self.assertIsNone(calls[0]["caption"])
-        self.assertEqual(calls[1]["caption"], "🎬 <b>Ep1</b>")
-        self.assertEqual(calls[1]["parse_mode"], ParseMode.HTML)
-        self.assertIsNone(calls[2]["caption"])
-        self.assertEqual(calls[3]["caption"], "🎬 <b>Ep2</b>")
+        self.assertEqual([m for m, _ in single_calls], ["photo_11", "video_12", "photo_13", "video_14"])
+        self.assertEqual([c for _, c in single_calls], [None, "🎬 <b>Ep1</b>", None, "🎬 <b>Ep2</b>"])
 
     async def test_process_direct_download_multi_album_and_single_and_partial_and_skip(self):
         async def run_batch(*, urls, send_single, enable_caption, exclude_words=None, skip_non_videos=False, fail_urls=None):
@@ -347,7 +346,8 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
                     pass
 
             next_mid = [100]
-            uploaded_kinds = {}
+            direct_sends = []
+            album_sends = []
 
             async def fake_download_video(client, url, fname, fsize, on_download_chunk=None):
                 fd, path = tempfile.mkstemp(suffix=".mp4")
@@ -356,19 +356,24 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
                     fh.write(b"0" * fsize)
                 return path
 
-            async def fake_upload(bot, user_client, backup_peer, streamer, file_name, file_size, **kw):
+            async def fake_upload(bot, user_client, uid, streamer, file_name, file_size, *, stage_only=False, caption=None, **kw):
                 next_mid[0] += 1
                 mid = next_mid[0]
-                uploaded_kinds[mid] = direct_handler._classify(file_name)
-                return mid, False
+                kind = direct_handler._classify(file_name)
+                if not stage_only:
+                    direct_sends.append((mid, file_name, caption))
+                    return direct_handler.StagedMedia(raw_media=None, kind=kind, name=file_name, size=file_size, caption=caption, item_id=mid), False
+                return direct_handler.StagedMedia(raw_media=f"{kind}_raw_{mid}", kind=kind, name=file_name, size=file_size, caption=caption, item_id=mid), False
+
+            async def fake_send_album(bot, uid, items, *, captions=None, **kw):
+                album_sends.append([(it.raw_media, captions[i] if captions else None) for i, it in enumerate(items)])
+                return len(items)
+
+            async def fake_send_single(bot, target, media, *, caption=None, **kw):
+                direct_sends.append((media, None, caption))
+                return 1
 
             bot = MagicMock()
-            bot.get_messages = AsyncMock(
-                side_effect=lambda chat_id, ids: [_make_backup_msg(i, uploaded_kinds[i]) for i in ids]
-            )
-            bot.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
-            bot.copy_message = AsyncMock(return_value=MagicMock())
-
             edits = []
 
             async def fake_edit(m, text, **kw):
@@ -376,12 +381,12 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(direct_handler, "DirectLinkClient", return_value=_FakeClient()), \
                  patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-                 patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
                  patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_download_video), \
                  patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
                  patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-                 patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
-                 patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+                 patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
+                 patch.object(direct_handler, "send_staged_album", side_effect=fake_send_album), \
+                 patch.object(direct_handler, "send_media_direct", side_effect=fake_send_single), \
                  patch.object(direct_handler, "safe_edit", side_effect=fake_edit), \
                  patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
                  patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
@@ -395,30 +400,28 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
                     slot_sid=slot.sid,
                 )
 
-            return bot, status_msg, edits
+            return album_sends, direct_sends, status_msg, edits
 
         # 1. Multi-link Album mode with caption + exclude_words
-        bot1, status1, _ = await run_batch(
+        albums1, singles1, status1, _ = await run_batch(
             urls=["https://cdn.example.com/v1-ad.mp4", "https://cdn.example.com/v2-ad.mp4"],
             send_single=False, enable_caption=True, exclude_words="-ad",
         )
-        bot1.send_media_group.assert_awaited_once()
-        bot1.copy_message.assert_not_awaited()
-        media_sent = bot1.send_media_group.call_args.args[1]
-        self.assertEqual([m.caption for m in media_sent], ["🎬 <b>v1</b>", "🎬 <b>v2</b>"])
+        self.assertEqual(len(albums1), 1)
+        self.assertEqual(singles1, [])
+        self.assertEqual([cap for _, cap in albums1[0]], ["🎬 <b>v1</b>", "🎬 <b>v2</b>"])
         status1.delete.assert_awaited_once()
 
         # 2. Multi-link Album mode with caption disabled
-        bot2, _, _ = await run_batch(
+        albums2, _, _, _ = await run_batch(
             urls=["https://cdn.example.com/v1-ad.mp4", "https://cdn.example.com/v2-ad.mp4"],
             send_single=False, enable_caption=False,
         )
-        bot2.send_media_group.assert_awaited_once()
-        media_sent2 = bot2.send_media_group.call_args.args[1]
-        self.assertEqual([m.caption for m in media_sent2], [None, None])
+        self.assertEqual(len(albums2), 1)
+        self.assertEqual([cap for _, cap in albums2[0]], [None, None])
 
-        # 3. Multi-link /single mode (videos + photo): never calls send_media_group, captions on videos only
-        bot3, status3, _ = await run_batch(
+        # 3. Multi-link /single mode (videos + photo): never calls send_staged_album, captions on videos only
+        albums3, singles3, status3, _ = await run_batch(
             urls=[
                 "https://cdn.example.com/v1-ad.mp4",
                 "https://cdn.example.com/pic1.jpg",
@@ -426,28 +429,27 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
             ],
             send_single=True, enable_caption=True, exclude_words="-ad",
         )
-        bot3.send_media_group.assert_not_awaited()
-        self.assertEqual(bot3.copy_message.await_count, 3)
-        caps3 = [c.kwargs["caption"] for c in bot3.copy_message.call_args_list]
-        self.assertEqual(caps3, ["🎬 <b>v1</b>", None, "🎬 <b>v2</b>"])
+        self.assertEqual(albums3, [])
+        self.assertEqual(len(singles3), 3)
+        self.assertEqual([cap for _, _, cap in singles3], ["🎬 <b>v1</b>", None, "🎬 <b>v2</b>"])
         status3.delete.assert_awaited_once()
 
         # 4. Partial link failure: bad link fails, valid links still deliver, status reports summary
-        bot4, status4, edits4 = await run_batch(
+        albums4, singles4, status4, edits4 = await run_batch(
             urls=["https://cdn.example.com/bad.mp4", "https://cdn.example.com/v1-ad.mp4"],
             send_single=True, enable_caption=False, fail_urls={"https://cdn.example.com/bad.mp4"},
         )
-        bot4.copy_message.assert_awaited_once()
+        self.assertEqual(len(singles4), 1)
         status4.delete.assert_not_awaited()
         self.assertTrue(any("1 fail berjaya" in e and "HTTP 404" in e for e in edits4))
 
         # 5. /skip modifier skips non-videos in multi-link mode
-        bot5, status5, edits5 = await run_batch(
+        albums5, singles5, status5, edits5 = await run_batch(
             urls=["https://cdn.example.com/pic1.jpg", "https://cdn.example.com/v1-ad.mp4"],
             send_single=True, enable_caption=True, skip_non_videos=True,
         )
-        bot5.copy_message.assert_awaited_once()
-        self.assertEqual(bot5.copy_message.call_args.kwargs["caption"], "🎬 <b>v1-ad</b>")
+        self.assertEqual(len(singles5), 1)
+        self.assertEqual(singles5[0][2], "🎬 <b>v1-ad</b>")
         self.assertTrue(any("Dilangkau" in e for e in edits5))
 
     async def test_handle_archive_calls_deliver_once_and_forwards_send_single(self):
@@ -468,17 +470,19 @@ class TestDirectMultiDeliveryAndPipeline(unittest.IsolatedAsyncioTestCase):
                 fh.write(b"video")
             yield {"path": p1, "name": "clip1.mp4", "size": 5, "kind": "video"}
 
+        staged_clip = direct_handler.StagedMedia(raw_media="raw_301", kind="video", name="clip1.mp4", size=5, item_id=301)
+
         with patch.object(direct_handler, "_download_archive_to_temp", side_effect=fake_dl_archive), \
              patch.object(direct_handler, "count_media_in_archive", return_value=1), \
              patch.object(direct_handler, "iter_extract_media", side_effect=fake_iter_extract), \
              patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 5, "width": 320, "height": 240})), \
              patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(direct_handler, "_upload_file_to_backup", new=AsyncMock(return_value=(301, False))), \
+             patch.object(direct_handler, "_upload_media_for_user", new=AsyncMock(return_value=(staged_clip, False))), \
              patch.object(direct_handler, "_deliver_to_user_multi", new=AsyncMock(return_value=(1, 1))) as mock_deliver, \
              patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
             count = await direct_handler._handle_archive(
-                MagicMock(), MagicMock(), MagicMock(), msg, status_msg,
+                MagicMock(), MagicMock(), msg, status_msg,
                 9001, "https://cdn.example.com/pack.zip", "pack.zip", 100,
                 enable_caption=True, exclude_words="x", send_single=True,
             )
@@ -556,22 +560,19 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
 
             uploaded_names = []
 
-            async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+            async def fake_upload(bot, uc, uid, streamer, fname, fsize, **kw):
                 uploaded_names.append((fname, fsize))
-                return 501, False
+                return direct_handler.StagedMedia(raw_media=None, kind="video", name=fname, size=fsize, item_id=501), False
 
             bot = MagicMock()
-            bot.copy_message = AsyncMock(return_value=MagicMock())
 
             with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
                  patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-                 patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
                  patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
                  patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
                  patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
                  patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-                 patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
-                 patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+                 patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
                  patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
                  patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
                  patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
@@ -638,29 +639,35 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
 
             next_mid = [100]
             mid_to_name = {}
+            album_batches = []
+            single_sends = []
 
-            async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+            async def fake_upload(bot, uc, uid, streamer, fname, fsize, *, stage_only=False, caption=None, **kw):
                 next_mid[0] += 1
                 mid = next_mid[0]
                 mid_to_name[mid] = fname
-                return mid, False
+                if not stage_only:
+                    single_sends.append((mid, caption))
+                    return direct_handler.StagedMedia(raw_media=None, kind="video", name=fname, size=fsize, caption=caption, item_id=mid), False
+                return direct_handler.StagedMedia(raw_media=f"video_fid_{mid}", kind="video", name=fname, size=fsize, caption=caption, item_id=mid), False
+
+            async def fake_send_album(bot, uid, items, *, captions=None, **kw):
+                album_batches.append((
+                    [it.raw_media for it in items],
+                    list(captions) if captions is not None else [],
+                ))
+                return len(items)
 
             bot = MagicMock()
-            bot.get_messages = AsyncMock(
-                side_effect=lambda chat_id, ids: [_make_backup_msg(i, "video") for i in ids]
-            )
-            bot.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
-            bot.copy_message = AsyncMock(return_value=MagicMock())
 
             with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
                  patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-                 patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
                  patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
                  patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
                  patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
                  patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-                 patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
-                 patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+                 patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
+                 patch.object(direct_handler, "send_staged_album", side_effect=fake_send_album), \
                  patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
                  patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
                  patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
@@ -677,13 +684,12 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
                 ["ep1.mp4", "ep2.mp4", "ep3.mp4", "ep4.mp4"],
             )
             if not send_single:
-                bot.send_media_group.assert_awaited_once()
-                media_sent = bot.send_media_group.call_args.args[1]
-                self.assertEqual([m.media for m in media_sent], ["video_fid_101", "video_fid_102", "video_fid_103", "video_fid_104"])
-                self.assertEqual([m.caption for m in media_sent], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
+                self.assertEqual(len(album_batches), 1)
+                self.assertEqual(album_batches[0][0], ["video_fid_101", "video_fid_102", "video_fid_103", "video_fid_104"])
+                self.assertEqual(album_batches[0][1], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
             else:
-                self.assertEqual([c.kwargs["message_id"] for c in bot.copy_message.call_args_list], [101, 102, 103, 104])
-                self.assertEqual([c.kwargs["caption"] for c in bot.copy_message.call_args_list], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
+                self.assertEqual([m for m, _ in single_sends], [101, 102, 103, 104])
+                self.assertEqual([c for _, c in single_sends], ["🎬 <b>ep1</b>", "🎬 <b>ep2</b>", "🎬 <b>ep3</b>", "🎬 <b>ep4</b>"])
 
     async def test_multi_link_mixed_media_preserves_exact_user_message_order(self):
         from app.utils.video_compressor import ConvertResult
@@ -730,40 +736,34 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
             )
 
         next_mid = [200]
-        uploaded_kinds = {}
 
-        async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+        async def fake_upload(bot, uc, uid, streamer, fname, fsize, **kw):
             next_mid[0] += 1
             mid = next_mid[0]
-            uploaded_kinds[mid] = direct_handler._classify(fname)
-            return mid, False
+            kind = direct_handler._classify(fname)
+            return direct_handler.StagedMedia(raw_media=f"{kind}_fid_{mid}", kind=kind, name=fname, size=fsize, item_id=mid), False
 
         delivery_events = []
 
-        async def fake_send_group(uid, ml):
-            delivery_events.append(("album", [m.media for m in ml]))
-            return [MagicMock() for _ in ml]
+        async def fake_send_group(bot, uid, items, **kw):
+            delivery_events.append(("album", [it.raw_media for it in items]))
+            return len(items)
 
-        async def fake_copy(**kw):
-            delivery_events.append(("single", kw["message_id"]))
-            return MagicMock()
+        async def fake_send_single(bot, target, media, **kw):
+            delivery_events.append(("single", media))
+            return 1
 
         bot = MagicMock()
-        bot.get_messages = AsyncMock(
-            side_effect=lambda chat_id, ids: [_make_backup_msg(i, uploaded_kinds[i]) for i in ids]
-        )
-        bot.send_media_group = AsyncMock(side_effect=fake_send_group)
-        bot.copy_message = AsyncMock(side_effect=fake_copy)
 
         with patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
              patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-             patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
              patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
              patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
              patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
-             patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+             patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
+             patch.object(direct_handler, "send_staged_album", side_effect=fake_send_group), \
+             patch.object(direct_handler, "send_media_direct", side_effect=fake_send_single), \
              patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
@@ -778,8 +778,8 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
             delivery_events,
             [
                 ("album", ["video_fid_201", "photo_fid_202", "video_fid_203"]),
-                ("single", 204),
-                ("single", 205),
+                ("single", "document_fid_204"),
+                ("single", "video_fid_205"),
             ],
         )
 
@@ -833,35 +833,29 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
         events = []
         next_mid = [300]
 
-        async def fake_upload(bot, uc, bp, streamer, fname, fsize, **kw):
+        async def fake_upload(bot, uc, uid, streamer, fname, fsize, **kw):
             next_mid[0] += 1
             mid = next_mid[0]
             if fsize > small_thresh:
                 events.append(("user_client_deliver", fname))
-                return mid, True
-            return mid, False
+                return direct_handler.StagedMedia(raw_media=None, kind="video", name=fname, size=fsize, item_id=mid), True
+            return direct_handler.StagedMedia(raw_media=mid, kind="video", name=fname, size=fsize, item_id=mid), False
 
-        async def fake_copy(**kw):
-            events.append(("bot_copy", kw["message_id"]))
-            return MagicMock()
+        async def fake_send_single(bot, target, media, **kw):
+            events.append(("bot_send", media))
+            return 1
 
         bot = MagicMock()
-        bot.get_messages = AsyncMock(
-            side_effect=lambda chat_id, ids: [_make_backup_msg(i, "video") for i in ids]
-        )
-        bot.send_media_group = AsyncMock(side_effect=lambda uid, ml: [MagicMock() for _ in ml])
-        bot.copy_message = AsyncMock(side_effect=fake_copy)
 
         with patch.object(direct_handler, "BOT_MAX_UPLOAD", small_thresh), \
              patch.object(direct_handler, "DirectLinkClient", return_value=_Client()), \
              patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
-             patch.object(direct_handler, "_get_backup_group_peer", new=AsyncMock(return_value=MagicMock())), \
              patch.object(direct_handler, "_download_video_to_temp", side_effect=fake_dl), \
              patch.object(direct_handler, "convert_direct_video_to_mp4", side_effect=fake_conv), \
              patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 10, "width": 640, "height": 360})), \
              patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
-             patch.object(direct_handler, "_upload_file_to_backup", side_effect=fake_upload), \
-             patch.object(direct_handler, "log_forward", new=AsyncMock()), \
+             patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
+             patch.object(direct_handler, "send_media_direct", side_effect=fake_send_single), \
              patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
@@ -875,38 +869,37 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             events,
             [
-                ("bot_copy", 301),
+                ("bot_send", 301),
                 ("user_client_deliver", "2_huge.mp4"),
-                ("bot_copy", 303),
+                ("bot_send", 303),
             ],
         )
 
     async def test_deliver_to_user_multi_safety_net_preserves_order(self):
         uploaded = [
-            (401, "video", "v1.mp4", 100),
-            (402, "video", "v2.mp4", 100),
-            (403, "video", "v3.mp4", 100),
+            direct_handler.StagedMedia(raw_media=401, kind="video", name="v1.mp4", size=100, item_id=401),
+            direct_handler.StagedMedia(raw_media=402, kind="video", name="v2.mp4", size=100, item_id=402),
+            direct_handler.StagedMedia(raw_media=403, kind="video", name="v3.mp4", size=100, item_id=403),
         ]
         status_msg = MagicMock()
         status_msg.edit = AsyncMock()
         status_msg.delete = AsyncMock()
 
-        # First pass fails every copy_message; safety-net pass succeeds in order
+        # First pass fails every send_media_direct; safety-net pass succeeds in order
         attempts = {}
         delivered_order = []
 
-        async def flaky_copy(**kw):
-            mid = kw["message_id"]
-            attempts[mid] = attempts.get(mid, 0) + 1
-            if attempts[mid] <= 3:  # fail all 3 retries in first pass
-                raise RuntimeError("transient")
-            delivered_order.append(mid)
-            return MagicMock()
+        async def flaky_send(bot, target, media, **kw):
+            attempts[media] = attempts.get(media, 0) + 1
+            if attempts[media] == 1:
+                return None
+            delivered_order.append(media)
+            return media
 
         bot = MagicMock()
-        bot.copy_message = AsyncMock(side_effect=flaky_copy)
 
-        with patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+        with patch.object(direct_handler, "send_media_direct", side_effect=flaky_send), \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
              patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
             sent, total = await direct_handler._deliver_to_user_multi(
                 bot, 555, uploaded, status_msg,

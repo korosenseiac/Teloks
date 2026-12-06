@@ -28,26 +28,18 @@ from pyrogram import Client
 from pyrogram.errors import FloodWait
 
 from app.utils.message import safe_edit, clear_reply_markup
-from pyrogram.raw.functions.messages import SendMedia
-from pyrogram.raw.functions.upload import SaveFilePart
-from pyrogram.raw.types import (
-    DocumentAttributeFilename,
-    DocumentAttributeVideo,
-    DocumentAttributeAudio,
-    InputMediaUploadedDocument,
-    InputMediaUploadedPhoto,
-    InputFile,
-    UpdateNewChannelMessage,
-    UpdateNewMessage,
-    UpdateShort,
-    UpdateShortSentMessage,
-    UpdateMessageID,
-)
-from pyrogram.types import Message, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 
-from app.config import BACKUP_GROUP_ID
-from app.database.db import log_forward, get_user_session, get_user_profile
+from app.bot.session_store import get_user_session
 from app.utils.streamer import upload_stream
+from app.utils.telegram_media import (
+    StagedMedia,
+    build_uploaded_media,
+    send_media_direct,
+    send_staged_album,
+    stage_uploaded_media,
+    upload_thumb_bytes,
+)
 from app.terabox.streamer import TeraBoxMediaStreamer
 from app.terabox.progress import ProgressTracker
 
@@ -195,44 +187,18 @@ async def _download_thumb_bytes(thumb_url: str, cookie_str: str) -> Optional[byt
     return None
 
 
-async def _upload_thumb_to_telegram(bot: Client, thumb_raw: bytes) -> Optional[InputFile]:
-    """Upload thumbnail bytes via SaveFilePart and return an InputFile."""
-    try:
-        thumb_file_id = random.randint(0, 2 ** 63 - 1)
-        await bot.invoke(
-            SaveFilePart(
-                file_id=thumb_file_id,
-                file_part=0,
-                bytes=thumb_raw,
-            )
-        )
-        return InputFile(
-            id=thumb_file_id,
-            parts=1,
-            name="thumb.jpg",
-            md5_checksum="",
-        )
-    except Exception as e:
-        print(f"[TeraBox] _upload_thumb_to_telegram error: {e}")
-    return None
-
-
-async def _upload_terabox_file_to_backup(
+async def _upload_terabox_file(
     bot: Client,
     tb_client,
-    backup_peer,
+    user_id: int,
     dlink: str,
     file_size: int,
     file_name: str,
     thumb_url: str = "",
     tracker: Optional[ProgressTracker] = None,
-) -> Optional[int]:
-    """
-    Download from TeraBox and upload to the backup Telegram group using the bot session.
-    Returns message_id or None on failure.
-    """
+) -> Optional[StagedMedia]:
+    """Download from TeraBox and stage on Telegram via ``UploadMedia`` (no backup group)."""
     try:
-        # Build callbacks for progress tracking
         on_dl = tracker.add_downloaded if tracker else None
         on_ul = tracker.add_uploaded if tracker else None
 
@@ -241,126 +207,36 @@ async def _upload_terabox_file_to_backup(
             on_download_chunk=on_dl,
         )
 
-        # Upload using bot session directly to backup group
         input_file = await upload_stream(bot, streamer, file_name, on_upload_chunk=on_ul)
 
         kind = _classify(file_name)
-        mime = _mime(file_name)
+        mime_type = _mime(file_name)
 
-        if kind == "photo":
-            media = InputMediaUploadedPhoto(file=input_file)
-        elif kind == "video":
-            # Download and upload thumbnail for video
-            thumb_input_file = None
-            if thumb_url:
-                thumb_raw = await _download_thumb_bytes(thumb_url, tb_client._cookie_str)
-                if thumb_raw:
-                    thumb_input_file = await _upload_thumb_to_telegram(bot, thumb_raw)
-                    if thumb_input_file:
-                        print(f"[TeraBox] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
+        thumb_input_file = None
+        if kind == "video" and thumb_url:
+            thumb_raw = await _download_thumb_bytes(thumb_url, tb_client._cookie_str)
+            if thumb_raw:
+                thumb_input_file = await upload_thumb_bytes(bot, thumb_raw, log_prefix="[TeraBox]")
+                if thumb_input_file:
+                    print(f"[TeraBox] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
 
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime,
-                attributes=[
-                    DocumentAttributeVideo(duration=0, w=0, h=0, supports_streaming=True),
-                    DocumentAttributeFilename(file_name=file_name),
-                ],
-                thumb=thumb_input_file,
-            )
-        elif kind == "audio":
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime,
-                attributes=[
-                    DocumentAttributeAudio(duration=0),
-                    DocumentAttributeFilename(file_name=file_name),
-                ],
-            )
-        else:
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime,
-                attributes=[DocumentAttributeFilename(file_name=file_name)],
-            )
+        media = build_uploaded_media(
+            input_file,
+            file_name,
+            kind,
+            mime_type,
+            thumb_input_file=thumb_input_file,
+        )
 
-        # Send directly to backup group using bot session
-        SEND_RETRIES = 5
-        updates = None
-        for send_attempt in range(1, SEND_RETRIES + 1):
-            try:
-                updates = await bot.invoke(
-                    SendMedia(
-                        peer=backup_peer,
-                        media=media,
-                        message="",
-                        random_id=random.randint(0, 2 ** 63 - 1),
-                    )
-                )
-                break  # success
-            except FloodWait as fw:
-                wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 15)
-                print(f"[TeraBox] FloodWait {wait}s on SendMedia for {file_name} (attempt {send_attempt}/{SEND_RETRIES})")
-                if send_attempt < SEND_RETRIES:
-                    await asyncio.sleep(wait + 2)
-                else:
-                    return None
-
-        if updates is None:
+        staged_raw = await stage_uploaded_media(
+            bot, user_id, media, retries=5, log_prefix="[TeraBox]"
+        )
+        if staged_raw is None:
             return None
-
-        # Extract message_id from various response types
-        msg_id = None
-
-        # Case 1: UpdateShortSentMessage — has .id directly
-        if isinstance(updates, UpdateShortSentMessage):
-            msg_id = updates.id
-
-        # Case 2: UpdateShort — has .update (singular)
-        elif isinstance(updates, UpdateShort):
-            upd = updates.update
-            if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                msg_id = upd.message.id
-
-        # Case 3: Updates / UpdatesCombined — has .updates (list)
-        elif hasattr(updates, "updates"):
-            for upd in updates.updates:
-                if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                    msg_id = upd.message.id
-                    break
-
-        if msg_id:
-            return msg_id
-
-        # Fallback: scan recent messages in the backup group
-        print(f"[TeraBox] WARNING: Could not extract msg_id from SendMedia response type={type(updates).__name__} for {file_name}")
-        print(f"[TeraBox] Response: {updates}")
-
-        try:
-            recent = await bot.get_messages(
-                BACKUP_GROUP_ID, list(range(-1, -4, -1))  # last 3 messages
-            )
-            if not isinstance(recent, list):
-                recent = [recent]
-            for msg in recent:
-                if msg and not getattr(msg, "empty", False):
-                    fname = None
-                    if msg.document:
-                        fname = msg.document.file_name
-                    elif msg.video:
-                        fname = msg.video.file_name
-                    elif msg.audio:
-                        fname = msg.audio.file_name
-                    if fname == file_name:
-                        print(f"[TeraBox] Fallback: found msg_id={msg.id} for {file_name}")
-                        return msg.id
-        except Exception as fb_err:
-            print(f"[TeraBox] Fallback search failed: {fb_err}")
-
-        return None
+        return StagedMedia(raw_media=staged_raw, kind=kind, name=file_name, size=file_size)
 
     except Exception as e:
-        print(f"[TeraBox] _upload_terabox_file_to_backup error ({file_name}): {e}")
+        print(f"[TeraBox] _upload_terabox_file error ({file_name}): {e}")
         import traceback; traceback.print_exc()
         return None
 
@@ -568,7 +444,7 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
     """Handler called when a user sends a TeraBox share link."""
     # -- Import here to avoid circular import (app.bot.main imports this file)
     from app.bot.main import (
-        begin_process, get_backup_group_peer, has_free_slot, is_cancelled,
+        begin_process, has_free_slot, is_cancelled,
         process_cancel_keyboard, process_limit_message, release_process,
     )
     from app.terabox import get_terabox_client
@@ -583,21 +459,6 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
     user_session = await get_user_session(user_id)
     if not user_session:
         await message.reply_text("❌ Belum login. Sila /start untuk login.")
-        return
-
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from app.bot.states import user_profile_states, ProfileStep
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\nSila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-                InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-            ]]),
-        )
-        user_profile_states[user_id] = {"step": ProfileStep.ASK_GENDER, "data": {}}
         return
 
     # ---------------------------------------------------------------- Parse link
@@ -916,12 +777,6 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
             await safe_edit(status_msg, msg)
             return
 
-        # 9. Resolve backup group peer
-        backup_peer = await get_backup_group_peer(bot)
-        if not backup_peer:
-            await safe_edit(status_msg, "❌ Backup group tidak dijumpai.")
-            return
-
         # Helper: fetch a fresh dlink for a single fs_id
         async def _refresh_dlink(fs_id: int) -> str:
             """Re-fetch a single dlink (handles expiry)."""
@@ -935,8 +790,8 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                 print(f"[TeraBox] _refresh_dlink error for fs_id={fs_id}: {e}")
             return ""
 
-        # 10. Upload files to backup group (photos concurrent, others sequential)
-        uploaded: List[Tuple[int, str, str, int]] = []
+        # 10. Stage files via UploadMedia (photos concurrent, others sequential)
+        uploaded: List[StagedMedia] = []
         total_up = len(enriched)
         MAX_RETRIES = 5
 
@@ -1021,7 +876,7 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                 async with _photo_sem:
                     if is_cancelled(user_id):
                         return None
-                    _bmid = None
+                    _staged = None
                     _dlink = _pe["dlink"]
                     for _att in range(1, MAX_RETRIES + 1):
                         if not _dlink:
@@ -1030,8 +885,8 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                             if not _dlink:
                                 print(f"[TeraBox] Still no dlink for {_pe['name']}")
                                 break
-                        _bmid = await _upload_terabox_file_to_backup(
-                            bot, tb, backup_peer,
+                        _staged = await _upload_terabox_file(
+                            bot, tb, user_id,
                             _dlink, _pe["size"], _pe["name"],
                             thumb_url=_pe.get("thumb_url", ""),
                             tracker=type("_Proxy", (), {
@@ -1039,15 +894,13 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                                 "add_uploaded": staticmethod(_photo_add_ul),
                             })(),
                         )
-                        if _bmid:
+                        if _staged:
                             break
                         print(f"[TeraBox] Photo upload failed for {_pe['name']} (attempt {_att}/{MAX_RETRIES}), refreshing dlink")
                         _dlink = await _refresh_dlink(_pe["fs_id"])
                     _photo_state["done"] += 1
                     await asyncio.sleep(0.3)
-                    if _bmid:
-                        return (_bmid, _pe["kind"], _pe["name"], _pe["size"])
-                    return None
+                    return _staged
 
             _photo_results = await asyncio.gather(
                 *[_upload_one_photo(pe) for pe in _photo_entries],
@@ -1068,13 +921,6 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                     continue
                 if _pr:
                     uploaded.append(_pr)
-                    _b, _k, _n, _s = _pr
-                    _cid = str(BACKUP_GROUP_ID).replace("-100", "")
-                    _lnk = f"https://t.me/c/{_cid}/{_b}"
-                    await log_forward(
-                        message.from_user.username, _b, _s,
-                        f"TeraBox/{surl}", _lnk
-                    )
 
         # --- Phase B: Upload non-photos sequentially with full progress ---
         for _seq_idx, entry in enumerate(_non_photo_entries, 1):
@@ -1092,7 +938,7 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
             )
             tracker.start()
 
-            bmid = None
+            staged_item = None
             dlink = entry["dlink"]
 
             for attempt in range(1, MAX_RETRIES + 1):
@@ -1103,13 +949,13 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
                         print(f"[TeraBox] Still no dlink for {entry['name']}")
                         break
 
-                bmid = await _upload_terabox_file_to_backup(
-                    bot, tb, backup_peer,
+                staged_item = await _upload_terabox_file(
+                    bot, tb, user_id,
                     dlink, entry["size"], entry["name"],
                     thumb_url=entry.get("thumb_url", ""),
                     tracker=tracker,
                 )
-                if bmid:
+                if staged_item:
                     break
 
                 print(f"[TeraBox] Upload failed for {entry['name']} (attempt {attempt}/{MAX_RETRIES}), refreshing dlink")
@@ -1122,14 +968,8 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
             await tracker.stop()
             await asyncio.sleep(1.5)
 
-            if bmid:
-                uploaded.append((bmid, entry["kind"], entry["name"], entry["size"]))
-                channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                link = f"https://t.me/c/{channel_id_str}/{bmid}"
-                await log_forward(
-                    message.from_user.username, bmid, entry["size"],
-                    f"TeraBox/{surl}", link
-                )
+            if staged_item:
+                uploaded.append(staged_item)
             else:
                 print(f"[TeraBox] Skipping {entry['name']} \u2014 upload failed.")
 
@@ -1139,165 +979,67 @@ async def terabox_link_handler(bot: Client, message: Message) -> None:
 
         await safe_edit(status_msg, "⬆️ Menghantar ke anda…")
 
-        # ---------- Reliable send helper with FloodWait + retry --------------
-        async def _safe_send(coro_factory, retries: int = 3):
-            """
-            Call coro_factory() up to *retries* times, handling FloodWait.
-            Returns the result on success, None on permanent failure.
-            """
-            for attempt in range(1, retries + 1):
-                try:
-                    return await coro_factory()
-                except FloodWait as fw:
-                    wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-                    print(f"[TeraBox] FloodWait {wait}s (attempt {attempt}/{retries})")
-                    await asyncio.sleep(wait + 1)
-                except Exception as e:
-                    print(f"[TeraBox] _safe_send error (attempt {attempt}/{retries}): {e}")
-                    if attempt < retries:
-                        await asyncio.sleep(2)
-            return None
+        delivered_ids: set = set()
 
-        # Track which backup message IDs have been confirmed delivered
-        delivered_mids: set = set()
-
-        # ---------- Helper: send one file individually -----------------------
-        async def _send_single(mid: int) -> bool:
-            """Send a single backup message to the user. Returns True on success."""
-            r = await _safe_send(
-                lambda _mid=mid: bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=BACKUP_GROUP_ID,
-                    message_id=_mid,
-                )
-            )
+        async def _send_single(item: StagedMedia) -> bool:
+            r = await send_media_direct(bot, user_id, item.raw_media, log_prefix="[TeraBox]")
             if r:
-                delivered_mids.add(mid)
+                delivered_ids.add(item.item_id)
                 return True
             return False
 
-        # ---------- Helper: send album chunk to user -------------------------
-        async def _send_album_to_user(
-            items: List[Tuple[int, str, str, int]],
-        ) -> None:
-            """
-            Send a list of backup-group items to the user as albums (max 8).
-            Tracks delivered mids in the outer `delivered_mids` set.
-            """
+        async def _send_album_to_user(items: List[StagedMedia]) -> None:
             if not items:
                 return
-
-            # Use 8 instead of 10 to stay safely within Telegram limits
             CHUNK = 8
-
             for i in range(0, len(items), CHUNK):
                 chunk = items[i : i + CHUNK]
-                chunk_mids = [mid for mid, *_ in chunk]
-
-                # Fetch backup messages
-                backup_msgs = await _safe_send(
-                    lambda _ids=chunk_mids: bot.get_messages(BACKUP_GROUP_ID, _ids)
-                )
-                if backup_msgs is None:
-                    # Fallback: send each individually
-                    for mid, kind, name, size in chunk:
-                        await _send_single(mid)
-                        await asyncio.sleep(0.5)
-                    continue
-
-                if not isinstance(backup_msgs, list):
-                    backup_msgs = [backup_msgs]
-
-                # Build media list for album
-                media_list = []
-                valid_mids = []  # track which mids made it into media_list
-                for msg in backup_msgs:
-                    if not msg or getattr(msg, "empty", False):
-                        continue
-                    if msg.photo:
-                        media_list.append(InputMediaPhoto(msg.photo.file_id))
-                        valid_mids.append(msg.id)
-                    elif msg.video:
-                        media_list.append(InputMediaVideo(msg.video.file_id))
-                        valid_mids.append(msg.id)
-                    elif msg.document:
-                        media_list.append(InputMediaDocument(msg.document.file_id))
-                        valid_mids.append(msg.id)
-
-                if not media_list:
-                    # get_messages returned nothing useful — send individually
-                    for mid, kind, name, size in chunk:
-                        await _send_single(mid)
-                        await asyncio.sleep(0.5)
-                    continue
-
-                if len(media_list) == 1:
-                    # send_media_group requires ≥2 items — send single file directly
-                    await _send_single(valid_mids[0])
+                if len(chunk) == 1:
+                    await _send_single(chunk[0])
                 else:
-                    # Try sending as album (preserves grouping)
-                    r = await _safe_send(
-                        lambda _ml=media_list: bot.send_media_group(user_id, _ml)
-                    )
-                    if r:
-                        # Verify: count actual messages returned
-                        actual = len(r) if isinstance(r, list) else 0
-                        if actual == len(media_list):
-                            # All delivered
-                            delivered_mids.update(valid_mids)
+                    actual = await send_staged_album(bot, user_id, chunk, log_prefix="[TeraBox]")
+                    if actual > 0:
+                        if actual >= len(chunk):
+                            delivered_ids.update(it.item_id for it in chunk)
                         else:
-                            # Partial delivery — mark what we can, remainder
-                            # will be caught by safety-net pass below
-                            print(f"[TeraBox] Album partial: sent {actual}/{len(media_list)}")
-                            for vm in valid_mids[:actual]:
-                                delivered_mids.add(vm)
+                            print(f"[TeraBox] Album partial: sent {actual}/{len(chunk)}")
+                            for it in chunk[:actual]:
+                                delivered_ids.add(it.item_id)
                     else:
-                        # Album failed — fallback: send each individually
-                        print(f"[TeraBox] Album send failed, falling back to individual sends")
-                        for mid in valid_mids:
-                            await _send_single(mid)
+                        print("[TeraBox] Album send failed, falling back to individual sends")
+                        for it in chunk:
+                            await _send_single(it)
                             await asyncio.sleep(0.5)
-
-                # Delay between chunks to avoid FloodWait
                 await asyncio.sleep(1.5)
 
         # 11. Separate by type for album grouping
-        photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
-        videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
-        audios = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "audio"]
-        others = [(mid, k, n, s) for mid, k, n, s in uploaded
-                  if k not in ("photo", "video", "audio")]
+        photos = [it for it in uploaded if it.kind == "photo"]
+        videos = [it for it in uploaded if it.kind == "video"]
+        audios = [it for it in uploaded if it.kind == "audio"]
+        others = [it for it in uploaded if it.kind not in ("photo", "video", "audio")]
 
-        # Send: photos album first
         await _send_album_to_user(photos)
-
-        # Send: videos album next
         await _send_album_to_user(videos)
 
-        # Send: audio files individually
-        for mid, k, n, s in audios:
-            await _send_single(mid)
+        for item in audios:
+            await _send_single(item)
             await asyncio.sleep(0.5)
 
-        # Send: other documents individually
-        for mid, k, n, s in others:
-            await _send_single(mid)
+        for item in others:
+            await _send_single(item)
             await asyncio.sleep(0.5)
 
         # ---------- SAFETY NET: resend any files not confirmed delivered ------
-        all_mids = {mid for mid, k, n, s in uploaded}
-        missing_mids = all_mids - delivered_mids
-
-        if missing_mids:
-            print(f"[TeraBox] Safety net: {len(missing_mids)} file(s) not confirmed delivered, resending individually")
-            await asyncio.sleep(2)  # extra breathing room
-            for mid in missing_mids:
-                await _send_single(mid)
+        missing_items = [it for it in uploaded if it.item_id not in delivered_ids]
+        if missing_items:
+            print(f"[TeraBox] Safety net: {len(missing_items)} file(s) not confirmed delivered, resending individually")
+            await asyncio.sleep(2)
+            for item in missing_items:
+                await _send_single(item)
                 await asyncio.sleep(1)
 
-        # Final count
         total_to_send = len(uploaded)
-        sent_count = len(delivered_mids)
+        sent_count = len(delivered_ids)
 
         # Summary
         if sent_count < total_to_send:

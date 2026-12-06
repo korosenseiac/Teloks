@@ -8,7 +8,6 @@ from pyrogram import Client, StopPropagation, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import (
     BotCommand,
-    ChatPrivileges,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -24,10 +23,9 @@ from pyrogram.raw.types import (
     DocumentAttributeAnimated,
     UpdateNewMessage, 
     UpdateNewChannelMessage, 
-    InputPeerChannel,
     InputFile
 )
-from app.config import API_ID, API_HASH, BOT_TOKEN, BACKUP_GROUP_ID, HLS_ENABLED, OWNER_ID
+from app.config import API_ID, API_HASH, BOT_TOKEN, HLS_ENABLED, OWNER_ID
 from app.warp import (
     AFFECTED_FEATURES as WARP_AFFECTED_FEATURES,
     WarpActionResult,
@@ -37,13 +35,21 @@ from app.warp import (
     get_warp_status,
     install_warp,
 )
-from app.database.db import add_user, save_user_session, log_forward, get_user_session, save_backup_group_cache, get_backup_group_cache, get_user_profile
+from app.bot.session_store import get_user_session
 from app.bot.session_manager import manager
 from app.bot import process_registry
 from app.utils.streamer import MediaStreamer, upload_stream
-from app.bot.auth import handle_login_command, handle_auth_message, handle_login_callback, cancel_login, handle_main_menu_callback, handle_profile_callback, handle_profile_age_message, start_profile_setup
-from app.bot.states import user_profile_states, ProfileStep
-from app.bot.states import user_profile_states, ProfileStep, CaptionStep
+from app.utils.telegram_media import (
+    StagedMedia,
+    build_uploaded_media,
+    extract_msg_id,
+    send_media_direct,
+    send_staged_album,
+    stage_uploaded_media,
+    upload_thumb_bytes,
+)
+from app.bot.auth import handle_login_command, handle_auth_message, handle_login_callback, cancel_login, handle_main_menu_callback
+from app.bot.states import CaptionStep
 from app.utils.message import safe_edit, clear_reply_markup
 from app.terabox.handler import terabox_link_handler, handle_tb_folder_callback, TERABOX_LINK_PATTERN
 from app.mediafire.handler import mediafire_link_handler, MEDIAFIRE_LINK_PATTERN
@@ -306,267 +312,18 @@ app = Client(
     bot_token=BOT_TOKEN
 )
 
-# Cache for backup group peer
-backup_group_peer = None
-backup_group_actual_id = None  # Store the actual working ID
-
-async def get_backup_group_peer(client: Client):
-    """Get and cache the backup group peer."""
-    global backup_group_peer, backup_group_actual_id
-    
-    if backup_group_peer:
-        return backup_group_peer
-    
-    # Try to load from database first (persistent cache)
-    cached = await get_backup_group_cache()
-    if cached:
-        try:
-            # Reconstruct the peer from cached data
-            backup_group_peer = InputPeerChannel(
-                channel_id=cached["group_id"],
-                access_hash=cached["access_hash"]
-            )
-            backup_group_actual_id = int(f"-100{cached['group_id']}")
-            print(f"✅ Backup group loaded from database cache: {backup_group_actual_id}")
-            return backup_group_peer
-        except Exception as e:
-            print(f"DEBUG: Failed to load from cache: {e}")
-    
-    # Prepare ID variations to try
-    raw_id = str(BACKUP_GROUP_ID)
-    if raw_id.startswith("-100"):
-        channel_id = int(raw_id[4:])
-    elif raw_id.startswith("-"):
-        channel_id = int(raw_id[1:])
-    else:
-        channel_id = int(raw_id)
-    
-    ids_to_try = [
-        BACKUP_GROUP_ID,                    # As configured
-        int(f"-100{channel_id}"),           # Supergroup format
-        -channel_id,                         # Basic group format
-    ]
-    # Remove duplicates while preserving order
-    ids_to_try = list(dict.fromkeys(ids_to_try))
-    
-    print(f"DEBUG: Will try these IDs: {ids_to_try}")
-    
-    for test_id in ids_to_try:
-        # Method 1: Try get_chat first (this can work if bot received updates from the group)
-        try:
-            chat = await client.get_chat(test_id)
-            backup_group_peer = await client.resolve_peer(test_id)
-            backup_group_actual_id = test_id
-            # Save to database for persistence
-            if hasattr(backup_group_peer, 'channel_id') and hasattr(backup_group_peer, 'access_hash'):
-                await save_backup_group_cache(backup_group_peer.channel_id, backup_group_peer.access_hash)
-            print(f"✅ Backup group resolved via get_chat: {test_id} ({chat.title})")
-            return backup_group_peer
-        except Exception as e:
-            print(f"DEBUG: get_chat({test_id}) failed: {e}")
-        
-        # Method 2: Try resolve_peer directly
-        try:
-            backup_group_peer = await client.resolve_peer(test_id)
-            backup_group_actual_id = test_id
-            # Save to database for persistence
-            if hasattr(backup_group_peer, 'channel_id') and hasattr(backup_group_peer, 'access_hash'):
-                await save_backup_group_cache(backup_group_peer.channel_id, backup_group_peer.access_hash)
-            print(f"✅ Backup group resolved via resolve_peer: {test_id}")
-            return backup_group_peer
-        except Exception as e:
-            print(f"DEBUG: resolve_peer({test_id}) failed: {e}")
-        
-        # Method 3: Try sending a test message
-        try:
-            test_msg = await client.send_message(test_id, "🤖 Bot initialized - this message can be deleted.")
-            await test_msg.delete()
-            backup_group_peer = await client.resolve_peer(test_id)
-            backup_group_actual_id = test_id
-            # Save to database for persistence
-            if hasattr(backup_group_peer, 'channel_id') and hasattr(backup_group_peer, 'access_hash'):
-                await save_backup_group_cache(backup_group_peer.channel_id, backup_group_peer.access_hash)
-            print(f"✅ Backup group resolved after send_message: {test_id}")
-            return backup_group_peer
-        except Exception as e:
-            print(f"DEBUG: send_message({test_id}) failed: {e}")
-    
-    print("Error")
-
-    return None
-
 # Regex to extract chat_id and message_id from Telegram links
 # Private: https://t.me/c/1234567890/123
 # Public:  https://t.me/username/123
 LINK_PATTERN = re.compile(r"https://t\.me/(?:c/(\d+)|([a-zA-Z][a-zA-Z0-9_]{3,}))/(\d+)")
 
-# Handler to cache any group the bot is in (runs on ANY message in groups)
-@app.on_message(filters.group, group=-1)
-async def cache_group_handler(client: Client, message: Message):
-    """This handler runs on every group message to cache the peer."""
-    global backup_group_peer, backup_group_actual_id
-    chat_id = message.chat.id
-    
-    # Check if this is our backup group
-    if chat_id == BACKUP_GROUP_ID or str(chat_id) == str(BACKUP_GROUP_ID):
-        if not backup_group_peer:
-            try:
-                backup_group_peer = await client.resolve_peer(chat_id)
-                backup_group_actual_id = chat_id
-                # Save to database for persistence across restarts
-                if hasattr(backup_group_peer, 'channel_id') and hasattr(backup_group_peer, 'access_hash'):
-                    await save_backup_group_cache(backup_group_peer.channel_id, backup_group_peer.access_hash)
-                print(f"✅ Backup group auto-cached from message: {chat_id} ({message.chat.title})")
-            except Exception as e:
-                print(f"DEBUG: Failed to cache group {chat_id}: {e}")
-
-@app.on_message(filters.command("checkgroup") & filters.group)
-async def check_group_handler(client: Client, message: Message):
-    """Debug command to check backup group status - only works in groups."""
-    global backup_group_peer, backup_group_actual_id
-    
-    # Only allow in backup group
-    if message.chat.id != BACKUP_GROUP_ID:
-        return  # Silently ignore if not in backup group
-    
-    response = f"**Backup Group Debug Info**\n\n"
-    response += f"Configured ID: `{BACKUP_GROUP_ID}`\n"
-    response += f"Cached Peer: `{backup_group_peer}`\n"
-    response += f"Actual ID: `{backup_group_actual_id}`\n\n"
-    
-    response += f"**This Chat:**\n"
-    response += f"ID: `{message.chat.id}`\n"
-    response += f"Title: {message.chat.title}\n"
-    response += f"Type: {message.chat.type}\n\n"
-    
-    # Try to cache this group and save to database
-    try:
-        backup_group_peer = await client.resolve_peer(message.chat.id)
-        backup_group_actual_id = message.chat.id
-        # Save to database for persistence across restarts
-        if hasattr(backup_group_peer, 'channel_id') and hasattr(backup_group_peer, 'access_hash'):
-            await save_backup_group_cache(backup_group_peer.channel_id, backup_group_peer.access_hash)
-        response += "✅ **Backup group peer cached and saved to database.**"
-    except Exception as e:
-        response += f"❌ Failed to cache: {e}"
-    
-    await message.reply_text(response)
-
-@app.on_message(filters.command("promote") & filters.group)
-async def promote_to_admin_handler(client: Client, message: Message):
-    """Promote a user to admin with all privileges - only works in backup group."""
-    global backup_group_peer, backup_group_actual_id
-    
-    # Only allow in backup group
-    if message.chat.id != BACKUP_GROUP_ID:
-        return  # Silently ignore if not in backup group
-    
-    # Check if user replied to a message or provided user ID/username
-    target_user = None
-    
-    if message.reply_to_message:
-        # Get user from replied message
-        target_user = message.reply_to_message.from_user
-    elif len(message.command) > 1:
-        # Get user from command argument (user_id or @username)
-        user_input = message.command[1]
-        try:
-            # Try to get user by ID or username
-            target_user = await client.get_users(user_input)
-        except Exception as e:
-            await message.reply_text(f"❌ User tidak dijumpai: {e}")
-            return
-    else:
-        await message.reply_text(
-            "❌ **Cara guna:**\n\n"
-            "1. Reply kepada mesej user yang ingin dipromote:\n"
-            "   `/promote`\n\n"
-            "2. Atau gunakan user ID/username:\n"
-            "   `/promote @username`\n"
-            "   `/promote 123456789`"
-        )
-        return
-    
-    if not target_user:
-        await message.reply_text("❌ User tidak dijumpai.")
-        return
-    
-    try:
-        # Create ChatPrivileges with all admin permissions enabled
-        # Note: can_post_messages and can_edit_messages are for channels only
-        privileges = ChatPrivileges(
-            can_manage_chat=True,
-            can_delete_messages=True,
-            can_manage_video_chats=True,
-            can_restrict_members=True,
-            can_promote_members=True,
-            can_change_info=True,
-            can_invite_users=True,
-            can_pin_messages=True,
-            is_anonymous=False
-        )
-        
-        # Promote the user
-        await client.promote_chat_member(
-            chat_id=message.chat.id,
-            user_id=target_user.id,
-            privileges=privileges
-        )
-        
-        # Build user display name
-        user_name = target_user.first_name
-        if target_user.last_name:
-            user_name += f" {target_user.last_name}"
-        if target_user.username:
-            user_name += f" (@{target_user.username})"
-        
-        await message.reply_text(
-            f"✅ **Berjaya!**\n\n"
-            f"User **{user_name}** telah dipromote sebagai admin dengan semua kebenaran:\n\n"
-            f"• Manage Chat ✓\n"
-            f"• Delete Messages ✓\n"
-            f"• Manage Video Chats ✓\n"
-            f"• Restrict Members ✓\n"
-            f"• Promote Members ✓\n"
-            f"• Change Info ✓\n"
-            f"• Invite Users ✓\n"
-            f"• Pin Messages ✓"
-        )
-        
-    except Exception as e:
-        await message.reply_text(f"❌ Gagal promote user: {e}")
-
 @app.on_message(filters.command("start"))
 async def start_handler(client: Client, message: Message):
-    await add_user(message.from_user.id, message.from_user.username)
-    
     # Check if user is already logged in
     existing_session = await get_user_session(message.from_user.id)
     is_logged_in = existing_session is not None
     
     if is_logged_in:
-        # Check if profile is complete
-        user_profile = await get_user_profile(message.from_user.id)
-        if not user_profile:
-            # Prompt for profile setup
-            await message.reply_text(
-                "👋 **Hye!**\n\n"
-                "✅ Dah login, tapi profile belum lengkap.\n\n"
-                "Sila set profile anda terlebih dahulu.\n\n"
-                "👇 **Pilih jantina anda:**",
-                reply_markup=InlineKeyboardMarkup([
-                    [
-                        InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-                        InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-                    ]
-                ])
-            )
-            user_profile_states[message.from_user.id] = {
-                "step": ProfileStep.ASK_GENDER,
-                "data": {}
-            }
-            return
-        
         welcome_text = (
             "👋 **Hye!**\n\n"
             "✅ Dah login. Follow @telokschannel. Kalau bot kena remove, admin akan update baru disitu.\n\n"
@@ -795,8 +552,6 @@ BOT_COMMANDS: List[BotCommand] = [
     BotCommand("warp_status", "Check WARP wireproxy & IP status (Owner)"),
     BotCommand("status", "Check disk, RAM & leftover temp/media (Owner)"),
     BotCommand("clean", "Clean leftover temp/media to free disk (Owner)"),
-    BotCommand("checkgroup", "Verify & cache backup group (Backup Group)"),
-    BotCommand("promote", "Promote user to admin (Backup Group)"),
 ]
 
 
@@ -819,7 +574,7 @@ def build_command_guide() -> str:
     return (
         "📖 **Panduan Lengkap Arahan Bot (Command Guide)**\n\n"
         "**🔹 Umum & Akaun**\n"
-        "• `/start` — Mulakan bot, semak status login/profile & buka menu utama\n"
+        "• `/start` — Mulakan bot, semak status login & buka menu utama\n"
         "• `/login` — Log masuk akaun Telegram anda (API ID, API Hash, telefon & OTP) untuk forward kandungan private\n"
         "• `/cancel` — Batalkan semua muat turun/muat naik aktif, prompt caption tertunda, atau proses login\n"
         "• `/commands` — Paparkan panduan lengkap semua arahan bot ini\n"
@@ -838,9 +593,6 @@ def build_command_guide() -> str:
         "**🖥️ Sistem & Storan (Owner Only)**\n"
         "• `/status` — Semak penggunaan cakera keras, RAM & imbas sisa fail temp/media\n"
         "• `/clean` — Bersihkan sisa fail temp/media untuk bebaskan ruang cakera (tambah `force` untuk paksa)\n\n"
-        "**👥 Admin Backup Group (Backup Group Only)**\n"
-        "• `/checkgroup` — Semak info debug & simpan cache peer Backup Group ke pangkalan data\n"
-        "• `/promote` — Lantik ahli sebagai admin penuh dalam Backup Group (reply mesej, `/promote @username`, atau `/promote <user_id>`)\n\n"
         "**🎬 Modifier Muat Turun (Hantar Bersama Link / Caption)**\n"
         "• `/skip` — Tambah `/skip` bersama link (Telegram, Direct, MediaFire, TeraBox, Magnet/URL Torrent) atau caption fail `.torrent` untuk muat turun **video sahaja**\n"
         "• `/single` — Tambah `/single` bersama berbilang Direct Link (atau arkib Direct) untuk menghantar setiap media sebagai mesej berasingan (bukan album)\n\n"
@@ -1737,11 +1489,6 @@ async def cancel_callback_handler(client: Client, callback_query):
     from app.bot.auth import cancel_login_callback
     await cancel_login_callback(client, callback_query)
 
-@app.on_callback_query(filters.regex(r"^profile_"))
-async def profile_callback_handler(client: Client, callback_query):
-    """Handle profile setup callbacks (gender selection)."""
-    await handle_profile_callback(client, callback_query)
-
 @app.on_callback_query(filters.regex(r"^tb_nav_"))
 async def tb_folder_callback_handler(client: Client, callback_query):
     """Handle TeraBox folder selection callbacks."""
@@ -1881,11 +1628,6 @@ async def auth_message_handler(client: Client, message: Message):
         message.stop_propagation()
         return
 
-    # Check if this message is part of the profile setup flow (age input)
-    if await handle_profile_age_message(client, message):
-        message.stop_propagation()
-        return
-    
     # Check if this message is part of the auth flow
     if await handle_auth_message(client, message):
         message.stop_propagation()
@@ -2250,17 +1992,15 @@ async def _process_archive_from_message(
     status_msg: Message,
     user_id: int,
     source_name: str,
-    backup_peer,
     skip_non_videos: bool = False,
 ):
     """
     Handle archive files (.zip/.rar) from forwarded messages.
-    Downloads the archive, extracts media files, uploads them, and sends to user.
+    Downloads the archive, extracts media files, stages them via UploadMedia,
+    and sends directly to the user as albums (no backup group needed).
 
     If skip_non_videos is True, only videos will be extracted (all non-video files skipped).
     """
-    from pyrogram.types import InputMediaPhoto, InputMediaVideo
-
     doc = target_msg.document
     file_name = getattr(doc, "file_name", "archive.zip")
     file_size = getattr(doc, "file_size", 0)
@@ -2309,8 +2049,8 @@ async def _process_archive_from_message(
 
         await safe_edit(status_msg, f"📤 Memuat naik {total_files} fail {media_type_msg} ke Telegram...")
 
-        # Extract and upload each media file
-        uploaded = []  # List of (backup_msg_id, kind, name, size)
+        # Extract and stage each media file
+        uploaded: List[StagedMedia] = []
         idx = 0
 
         async for mf in iter_extract_media(archive_path, extract_dir, skip_non_videos):
@@ -2345,101 +2085,26 @@ async def _process_archive_from_message(
                     duration = video_meta.get("duration", 0) if video_meta else 0
                     thumb_raw = await _archive_generate_video_thumb(file_path, duration)
                     if thumb_raw and len(thumb_raw) > 100:
-                        # Upload thumbnail using raw API
-                        try:
-                            from pyrogram.raw.functions.upload import SaveFilePart
-                            thumb_file_id = random.randint(0, 2**63 - 1)
-                            await bot.invoke(
-                                SaveFilePart(
-                                    file_id=thumb_file_id,
-                                    file_part=0,
-                                    bytes=thumb_raw,
-                                )
-                            )
-                            thumb_input_file = InputFile(
-                                id=thumb_file_id,
-                                parts=1,
-                                name="thumb.jpg",
-                                md5_checksum=""
-                            )
-                        except Exception as e:
-                            print(f"[Archive] Failed to upload thumbnail: {e}")
+                        thumb_input_file = await upload_thumb_bytes(bot, thumb_raw, log_prefix="[Archive]")
 
                 # Create FileStreamer for the extracted file
                 streamer = FileStreamer(file_path, name)
                 input_file = await upload_stream(bot, streamer, name)
 
-                # Determine media type and upload to backup group
-                if kind == "photo":
-                    media = InputMediaUploadedPhoto(file=input_file)
-                elif kind == "video":
-                    # Use actual video metadata
-                    duration = video_meta.get("duration", 0) if video_meta else 0
-                    width = video_meta.get("width", 0) if video_meta else 0
-                    height = video_meta.get("height", 0) if video_meta else 0
+                media = build_uploaded_media(
+                    input_file,
+                    name,
+                    kind,
+                    mime(name),
+                    thumb_input_file=thumb_input_file,
+                    video_meta=video_meta,
+                )
 
-                    video_attrs = [
-                        DocumentAttributeVideo(
-                            duration=duration,
-                            w=width,
-                            h=height,
-                            supports_streaming=True,
-                        ),
-                        DocumentAttributeFilename(file_name=name),
-                    ]
-                    media = InputMediaUploadedDocument(
-                        file=input_file,
-                        mime_type=mime(name),
-                        attributes=video_attrs,
-                        thumb=thumb_input_file,
+                staged_raw = await stage_uploaded_media(bot, user_id, media, log_prefix="[Archive]")
+                if staged_raw is not None:
+                    uploaded.append(
+                        StagedMedia(raw_media=staged_raw, kind=kind, name=name, size=size)
                     )
-                else:
-                    # Document
-                    media = InputMediaUploadedDocument(
-                        file=input_file,
-                        mime_type=mime(name),
-                        attributes=[DocumentAttributeFilename(file_name=name)],
-                    )
-
-                # Send to backup group with retry logic
-                result = None
-                for attempt in range(3):
-                    try:
-                        result = await bot.invoke(
-                            SendMedia(
-                                peer=backup_peer,
-                                media=media,
-                                message="",
-                                random_id=random.randint(0, 2**63 - 1),
-                            )
-                        )
-                        break
-                    except FloodWait as fw:
-                        wait = getattr(fw, "value", getattr(fw, "x", 10))
-                        if wait > 120:
-                            print(f"FloodWait {wait}s too long, skipping file")
-                            break
-                        print(f"FloodWait {wait}s on archive upload (attempt {attempt+1}/3)")
-                        await asyncio.sleep(wait + 1)
-
-                if result:
-                    # Extract message ID from result
-                    backup_msg_id = None
-                    for upd in getattr(result, "updates", []):
-                        if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                            backup_msg_id = upd.message.id
-                            break
-
-                    if backup_msg_id:
-                        uploaded.append((backup_msg_id, kind, name, size))
-
-                        # Log to database
-                        channel_id = str(BACKUP_GROUP_ID).replace("-100", "")
-                        link = f"https://t.me/c/{channel_id}/{backup_msg_id}"
-                        await log_forward(
-                            message.from_user.username, backup_msg_id, size,
-                            f"Archive/{file_name}/{name}", link
-                        )
 
             except Exception as e:
                 print(f"[Archive] Error uploading {name}: {e}")
@@ -2459,92 +2124,46 @@ async def _process_archive_from_message(
             return
 
         # Group files by type for album sending
-        photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
-        videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
-        others = [(mid, k, n, s) for mid, k, n, s in uploaded if k not in ("photo", "video")]
+        photos = [item for item in uploaded if item.kind == "photo"]
+        videos = [item for item in uploaded if item.kind == "video"]
+        others = [item for item in uploaded if item.kind not in ("photo", "video")]
 
         await safe_edit(status_msg, "⬆️ Menghantar ke anda...")
 
-        # Helper to send as album chunks
-        async def send_album_chunk(items, media_type):
+        # Helper to send as album chunks directly to user
+        async def send_album_chunk(items: List[StagedMedia]):
             CHUNK = 8  # Telegram max 10 per album, use 8 for safety
 
             for i in range(0, len(items), CHUNK):
-                chunk = items[i:i+CHUNK]
-
-                # Fetch messages from backup group
+                chunk = items[i:i + CHUNK]
                 try:
-                    msg_ids = [item[0] for item in chunk]
-                    backup_msgs = await bot.get_messages(BACKUP_GROUP_ID, msg_ids)
-
-                    if len(backup_msgs) == 1:
-                        # Single file - use copy_message
-                        for attempt in range(3):
-                            try:
-                                await bot.copy_message(
-                                    chat_id=user_id,
-                                    from_chat_id=BACKUP_GROUP_ID,
-                                    message_id=backup_msgs[0].id
-                                )
-                                break
-                            except FloodWait as fw:
-                                wait = getattr(fw, "value", getattr(fw, "x", 10))
-                                if wait > 60:
-                                    break
-                                await asyncio.sleep(wait + 1)
+                    if len(chunk) == 1:
+                        await send_media_direct(bot, user_id, chunk[0].raw_media, log_prefix="[Archive]")
                     else:
-                        # Multiple files - build album
-                        media_list = []
-                        for msg in backup_msgs:
-                            if msg.photo:
-                                media_list.append(InputMediaPhoto(msg.photo.file_id))
-                            elif msg.video:
-                                media_list.append(InputMediaVideo(msg.video.file_id))
-                            elif msg.document:
-                                # For documents, use copy_message individually
-                                pass
-
-                        if media_list:
-                            for attempt in range(3):
-                                try:
-                                    await bot.send_media_group(chat_id=user_id, media=media_list)
-                                    break
-                                except FloodWait as fw:
-                                    wait = getattr(fw, "value", getattr(fw, "x", 10))
-                                    if wait > 60:
-                                        break
-                                    await asyncio.sleep(wait + 1)
+                        sent = await send_staged_album(bot, user_id, chunk, log_prefix="[Archive]")
+                        if sent == 0:
+                            for item in chunk:
+                                await send_media_direct(bot, user_id, item.raw_media, log_prefix="[Archive]")
+                                await asyncio.sleep(0.5)
                 except Exception as e:
                     print(f"[Archive] Error sending album: {e}")
 
         # Send photos as album(s)
         if photos:
-            await send_album_chunk(photos, "photo")
+            await send_album_chunk(photos)
 
         # Send videos as album(s)
         if videos:
-            await send_album_chunk(videos, "video")
+            await send_album_chunk(videos)
 
         # Send other files individually
-        for mid, kind, name, size in others:
+        for item in others:
             try:
-                for attempt in range(3):
-                    try:
-                        await bot.copy_message(
-                            chat_id=user_id,
-                            from_chat_id=BACKUP_GROUP_ID,
-                            message_id=mid
-                        )
-                        break
-                    except FloodWait as fw:
-                        wait = getattr(fw, "value", getattr(fw, "x", 10))
-                        if wait > 60:
-                            break
-                        await asyncio.sleep(wait + 1)
+                await send_media_direct(bot, user_id, item.raw_media, log_prefix="[Archive]")
             except Exception as e:
-                print(f"[Archive] Error sending {name}: {e}")
+                print(f"[Archive] Error sending {item.name}: {e}")
 
-        total_size = sum(s for _, _, _, s in uploaded)
+        total_size = sum(item.size for item in uploaded)
         await safe_edit(
             status_msg,
             f"✅ **Selesai!**\n\n"
@@ -2670,154 +2289,42 @@ def _is_video_message(target_msg: Message) -> bool:
 
 
 
-async def send_album_to_user(client, user_id, items, source_name, username, status_msg):
-    """Send a list of uploaded media items to the user as chunked albums.
+async def send_album_to_user(client, user_id, items, status_msg):
+    """Send a list of staged media items directly to the user as chunked albums.
 
-    `items` is a list of (file_id, media_type, file_size, metadata) tuples
-    (as returned by upload_single_media_for_group). Media is chunked into
-    groups of ALBUM_CHUNK_SIZE (10). Each chunk is uploaded to the backup
-    group as an album, then forwarded to the user as an album (with
-    copy_message fallback on FloodWait).
-
-    Returns the list of backup message ids created.
+    ``items`` is a list of ``(StagedMedia, media_type, file_size, metadata)`` tuples
+    (as returned by ``upload_single_media_for_group``). Media is chunked into
+    groups of ALBUM_CHUNK_SIZE (10) and delivered directly via ``SendMultiMedia``
+    (with individual ``SendMedia`` fallback).
     """
-    from pyrogram.types import (
-        InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio,
-    )
-
-    backup_msg_ids = []
+    sent_count = 0
     if not items:
-        return backup_msg_ids
+        return sent_count
 
     total_chunks = math.ceil(len(items) / ALBUM_CHUNK_SIZE)
 
     for chunk_idx in range(total_chunks):
         chunk = items[chunk_idx * ALBUM_CHUNK_SIZE:(chunk_idx + 1) * ALBUM_CHUNK_SIZE]
-
-        # Build InputMedia list using file_ids for backup group
-        backup_media_list = []
-        for file_id, media_type, _file_size, metadata in chunk:
-            if media_type == "photo":
-                backup_media_list.append(InputMediaPhoto(file_id))
-            elif media_type in ("video", "animation"):
-                backup_media_list.append(InputMediaVideo(
-                    file_id,
-                    duration=metadata.get("duration", 0),
-                    width=metadata.get("width", 0),
-                    height=metadata.get("height", 0),
-                ))
-            elif media_type == "audio":
-                backup_media_list.append(InputMediaAudio(
-                    file_id,
-                    duration=metadata.get("duration", 0),
-                    title=metadata.get("title", ""),
-                    performer=metadata.get("performer", ""),
-                ))
-            else:
-                backup_media_list.append(InputMediaDocument(file_id))
-
-        await safe_edit(
-            status_msg,
-            f"📤 Menghantar album {chunk_idx + 1}/{total_chunks}...",
-        )
-
-        # Send to backup with FloodWait handling
-        backup_msgs = None
-        try:
-            for attempt in range(3):
-                try:
-                    backup_msgs = await client.send_media_group(
-                        chat_id=BACKUP_GROUP_ID,
-                        media=backup_media_list,
-                    )
-                    break
-                except FloodWait as fw:
-                    wait = getattr(fw, "value", getattr(fw, "x", 10))
-                    if wait > 300:
-                        print(f"FloodWait too long ({wait}s) for backup send, skipping chunk...")
-                        raise
-                    print(f"FloodWait {wait}s on backup send (attempt {attempt+1}/3)")
-                    await asyncio.sleep(wait + 1)
-            if not backup_msgs:
-                raise Exception("Failed to send media group after retries")
-        except Exception as e:
-            print(f"DEBUG: Failed to send media group to backup (chunk {chunk_idx + 1}): {e}")
-            import traceback
-            traceback.print_exc()
-            continue  # skip this chunk, try the next
-
-        for backup_msg in backup_msgs:
-            backup_msg_ids.append(backup_msg.id)
-
-        # Log the album (first message id represents it)
-        total_album_size = sum(item[2] for item in chunk)
-        first_msg_id = backup_msgs[0].id
-        channel_id = str(BACKUP_GROUP_ID).replace("-100", "")
-        backup_message_link = f"https://t.me/c/{channel_id}/{first_msg_id}"
-        try:
-            await log_forward(username, first_msg_id, total_album_size, source_name, backup_message_link)
-        except Exception as e:
-            print(f"DEBUG: log_forward failed: {e}")
-
-        # Build media list using file_ids from backup messages (no re-upload).
-        # Preserve video duration/dimensions so Telegram renders the album
-        # preview (including thumbnail) correctly.
-        user_media_list = []
-        for backup_msg in backup_msgs:
-            if backup_msg.photo:
-                user_media_list.append(InputMediaPhoto(backup_msg.photo.file_id))
-            elif backup_msg.video:
-                user_media_list.append(InputMediaVideo(
-                    backup_msg.video.file_id,
-                    duration=backup_msg.video.duration or 0,
-                    width=backup_msg.video.width or 0,
-                    height=backup_msg.video.height or 0,
-                ))
-            elif backup_msg.audio:
-                user_media_list.append(InputMediaAudio(
-                    backup_msg.audio.file_id,
-                    duration=backup_msg.audio.duration or 0,
-                ))
-            elif backup_msg.document:
-                user_media_list.append(InputMediaDocument(backup_msg.document.file_id))
+        staged_items = [entry[0] for entry in chunk]
 
         await safe_edit(status_msg, f"⬆️ Menghantar album {chunk_idx + 1}/{total_chunks} ke anda...")
 
-        if user_media_list:
-            album_sent = False
-            for attempt in range(3):
-                try:
-                    await client.send_media_group(chat_id=user_id, media=user_media_list)
-                    album_sent = True
-                    break
-                except FloodWait as fw:
-                    wait = getattr(fw, "value", getattr(fw, "x", 10))
-                    if wait > 60:
-                        print(f"FloodWait {wait}s too long for album, using copy_message fallback...")
-                        break
-                    print(f"FloodWait {wait}s on user album (attempt {attempt+1}/3)")
-                    await asyncio.sleep(wait + 1)
-
-            # Fallback: copy messages individually if album send failed
-            if not album_sent:
-                for backup_msg in backup_msgs:
-                    for copy_attempt in range(3):
-                        try:
-                            await client.copy_message(
-                                chat_id=user_id,
-                                from_chat_id=BACKUP_GROUP_ID,
-                                message_id=backup_msg.id,
-                            )
-                            break
-                        except FloodWait as fw:
-                            wait = getattr(fw, "value", getattr(fw, "x", 10))
-                            if wait > 300:
-                                print(f"FloodWait {wait}s too long for copy, skipping...")
-                                break
-                            await asyncio.sleep(wait + 1)
+        if len(staged_items) == 1:
+            msg_id = await send_media_direct(client, user_id, staged_items[0].raw_media, log_prefix="[Album]")
+            if msg_id:
+                sent_count += 1
+        else:
+            delivered = await send_staged_album(client, user_id, staged_items, log_prefix="[Album]")
+            if delivered > 0:
+                sent_count += delivered
+            else:
+                for staged in staged_items:
+                    msg_id = await send_media_direct(client, user_id, staged.raw_media, log_prefix="[Album]")
+                    if msg_id:
+                        sent_count += 1
                     await asyncio.sleep(0.5)
 
-    return backup_msg_ids
+    return sent_count
 
 
 @app.on_message(filters.regex(LINK_PATTERN) & filters.private)
@@ -2833,27 +2340,6 @@ async def link_handler(client: Client, message: Message):
     user_session = await get_user_session(user_id)
     if not user_session:
         await message.reply_text("❌ Belum login. Sila /start untuk login.")
-        return
-    
-    # Check if user has completed profile setup
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        # Start profile setup
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\n"
-            "Sila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**",
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-                    InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-                ]
-            ])
-        )
-        user_profile_states[user_id] = {
-            "step": ProfileStep.ASK_GENDER,
-            "data": {}
-        }
         return
     
     # --- Phase 1: Parse all telegram links in the message (one per line supported) ---
@@ -2940,10 +2426,6 @@ async def link_handler(client: Client, message: Message):
                         # Single link with archive: process it directly
                         source_name = (target_msg.chat.title if target_msg.chat and target_msg.chat.title
                                        else "Unknown")
-                        backup_peer = await get_backup_group_peer(client)
-                        if not backup_peer:
-                            await safe_edit(status_msg, "❌ Backup group belum di-setup.")
-                            return
                         await _process_archive_from_message(
                             bot=client,
                             user_client=user_client,
@@ -2952,7 +2434,6 @@ async def link_handler(client: Client, message: Message):
                             status_msg=status_msg,
                             user_id=user_id,
                             source_name=source_name,
-                            backup_peer=backup_peer,
                             skip_non_videos=skip_non_videos,
                         )
                         return
@@ -3018,18 +2499,12 @@ async def link_handler(client: Client, message: Message):
             await safe_edit(status_msg, error_msg)
             return
 
-        # Use the first collected message's chat title as the source name for logging
-        first_msg = collected_messages[0]
-        source_name = (first_msg.chat.title if first_msg.chat and first_msg.chat.title
-                       else "Unknown")
-        username = message.from_user.username
-
         # --- Phase 4: Upload all media ---
-        # uploaded_media: list of (file_id, media_type, file_size, metadata) for album-able types
+        # uploaded_media: list of (StagedMedia, media_type, file_size, metadata) for album-able types
         uploaded_media = []
-        # others_backup_ids: list of backup message ids for non-album-able types
-        # (voice/video_note/sticker) sent via process_single_media + copy_message
-        others_backup_ids = []
+        # non-album-able types (voice/video_note/sticker) are sent directly to user via process_single_media
+        others_sent_count = 0
+        others_total_size = 0
         total_files = len(collected_messages)
 
         for idx, msg_to_process in enumerate(collected_messages, 1):
@@ -3044,31 +2519,24 @@ async def link_handler(client: Client, message: Message):
 
             media_type = _media_type_of(msg_to_process)
 
-            # "Others" types don't have a clean InputMedia* album wrapper in the
-            # existing code path; route them through process_single_media which
-            # keeps the backup message, then copy_message to the user.
+            # "Others" types don't belong in albums; send them directly to the user
             if media_type in ("voice", "video_note", "sticker"):
-                backup_msg_id, file_name, file_size = await process_single_media(
+                sent_msg_id, file_name, file_size = await process_single_media(
                     client, user_client, msg_to_process, message, status_msg, idx, total_files
                 )
-                if backup_msg_id:
-                    others_backup_ids.append(backup_msg_id)
-                    channel_id = str(BACKUP_GROUP_ID).replace("-100", "")
-                    backup_message_link = f"https://t.me/c/{channel_id}/{backup_msg_id}"
-                    try:
-                        await log_forward(username, backup_msg_id, file_size, source_name, backup_message_link)
-                    except Exception as e:
-                        print(f"DEBUG: log_forward failed: {e}")
+                if sent_msg_id:
+                    others_sent_count += 1
+                    others_total_size += file_size or 0
                 continue
 
-            # Album-able types: upload and keep only the file_id
+            # Album-able types: stage via UploadMedia (no backup group message created)
             result = await upload_single_media_for_group(
-                client, user_client, msg_to_process, idx, total_files
+                client, user_client, user_id, msg_to_process, idx, total_files
             )
             if result:
                 uploaded_media.append(result)
 
-        if not uploaded_media and not others_backup_ids:
+        if not uploaded_media and not others_sent_count:
             await safe_edit(status_msg, "❌ Gagal memproses media/file.")
             return
 
@@ -3080,29 +2548,15 @@ async def link_handler(client: Client, message: Message):
         document_items = [m for m in uploaded_media if m[1] == "document"]
 
         if visual_items:
-            await send_album_to_user(client, user_id, visual_items, source_name, username, status_msg)
+            await send_album_to_user(client, user_id, visual_items, status_msg)
         if audio_items:
-            await send_album_to_user(client, user_id, audio_items, source_name, username, status_msg)
+            await send_album_to_user(client, user_id, audio_items, status_msg)
         if document_items:
-            await send_album_to_user(client, user_id, document_items, source_name, username, status_msg)
-
-        # Send "others" (voice/video_note/sticker) individually via copy_message
-        if others_backup_ids:
-            await safe_edit(status_msg, f"⬆️ Mengirim {len(others_backup_ids)} file(s) ke Anda...")
-            for backup_msg_id in others_backup_ids:
-                try:
-                    await client.copy_message(
-                        chat_id=user_id,
-                        from_chat_id=BACKUP_GROUP_ID,
-                        message_id=backup_msg_id,
-                        caption="",
-                    )
-                except Exception as e:
-                    print(f"DEBUG: Failed to copy message {backup_msg_id}: {e}")
+            await send_album_to_user(client, user_id, document_items, status_msg)
 
         # --- Phase 6: Finalize ---
-        total_media = len(uploaded_media) + len(others_backup_ids)
-        total_size = sum(m[2] for m in uploaded_media)
+        total_media = len(uploaded_media) + others_sent_count
+        total_size = sum(m[2] for m in uploaded_media) + others_total_size
         media_label = "Video" if skip_non_videos else "Media"
         summary = f"✅ **Selesai!**\n\n📁 {media_label}: {total_media}\n📦 Jumlah: {format_file_size(total_size)}"
         if skipped_archives:
@@ -3202,15 +2656,11 @@ async def _generate_video_thumbnail(media_source):
                 pass
 
 
-async def upload_single_media_for_group(client: Client, user_client: Client, target_msg: Message,
-                                         current_idx: int, total_count: int):
-    """Upload a single media file to Telegram and return file_id with media type info.
-    Returns (file_id, media_type, file_size, metadata) or None if failed."""
+async def upload_single_media_for_group(client: Client, user_client: Client, user_id: int,
+                                         target_msg: Message, current_idx: int, total_count: int):
+    """Upload and stage a single media file via ``UploadMedia`` (no chat message sent).
+    Returns ``(StagedMedia, media_type, file_size, metadata)`` or None if failed."""
     try:
-        from io import BytesIO
-        import tempfile
-        import os
-        
         # Get media object and file info
         media_obj = (target_msg.document or target_msg.video or target_msg.audio or 
                      target_msg.photo or target_msg.voice or target_msg.video_note or
@@ -3237,37 +2687,33 @@ async def upload_single_media_for_group(client: Client, user_client: Client, tar
             media_source = await user_client.download_media(target_msg, in_memory=True)
             if media_source:
                 media_source.name = file_name if not target_msg.photo else "photo.jpg"
-        
-        # Send to backup group to get file_id, then delete
-        sent_msg = None
+                if hasattr(media_source, "seek"):
+                    media_source.seek(0)
         
         try:
+            if media_source is None:
+                return None
+
+            input_file = await client.save_file(media_source)
+
             if target_msg.photo:
-                sent_msg = await client.send_photo(BACKUP_GROUP_ID, photo=media_source)
+                uploaded_media = InputMediaUploadedPhoto(file=input_file)
                 media_type = "photo"
                 metadata = {}
-                file_id = sent_msg.photo.file_id if sent_msg and sent_msg.photo else None
             elif target_msg.video:
                 video = target_msg.video
-                # Download thumbnail from source video
                 thumb_data = None
                 try:
                     if video.thumbs:
                         thumb_data = await user_client.download_media(
                             video.thumbs[0].file_id, in_memory=True
                         )
-                        # CRITICAL: rewind the BytesIO before passing to send_video,
-                        # otherwise Pyrogram reads from EOF and the thumbnail is
-                        # empty/invalid -> Telegram shows a black thumbnail.
                         if thumb_data is not None and hasattr(thumb_data, "seek"):
                             thumb_data.seek(0)
                 except Exception as e:
                     print(f"DEBUG: Failed to download video thumbnail: {e}")
                     thumb_data = None
 
-                # If the source video has no thumbnail, try to generate one from
-                # the downloaded file using ffmpeg. Without this, some videos end
-                # up with a black thumbnail in the final album.
                 if thumb_data is None and media_source is not None:
                     try:
                         thumb_data = await _generate_video_thumbnail(media_source)
@@ -3275,46 +2721,66 @@ async def upload_single_media_for_group(client: Client, user_client: Client, tar
                         print(f"DEBUG: Failed to generate video thumbnail: {e}")
                         thumb_data = None
 
-                sent_msg = await client.send_video(
-                    BACKUP_GROUP_ID, 
-                    video=media_source,
-                    thumb=thumb_data,
-                    duration=video.duration or 0,
-                    width=video.width or 0,
-                    height=video.height or 0,
-                    supports_streaming=True
+                thumb_input_file = None
+                if thumb_data is not None:
+                    if hasattr(thumb_data, "seek"):
+                        thumb_data.seek(0)
+                        thumb_raw = thumb_data.read()
+                    elif isinstance(thumb_data, (bytes, bytearray)):
+                        thumb_raw = bytes(thumb_data)
+                    else:
+                        thumb_raw = None
+                    if thumb_raw:
+                        thumb_input_file = await upload_thumb_bytes(client, thumb_raw, log_prefix="[Album]")
+
+                uploaded_media = InputMediaUploadedDocument(
+                    file=input_file,
+                    mime_type=video.mime_type or "video/mp4",
+                    attributes=[
+                        DocumentAttributeVideo(
+                            duration=video.duration or 0,
+                            w=video.width or 0,
+                            h=video.height or 0,
+                            supports_streaming=True,
+                        ),
+                        DocumentAttributeFilename(file_name=file_name),
+                    ],
+                    thumb=thumb_input_file,
                 )
                 media_type = "video"
                 metadata = {"duration": video.duration or 0, "width": video.width or 0, "height": video.height or 0}
-                file_id = sent_msg.video.file_id if sent_msg and sent_msg.video else None
             elif target_msg.audio:
                 audio = target_msg.audio
-                sent_msg = await client.send_audio(
-                    BACKUP_GROUP_ID,
-                    audio=media_source,
-                    duration=audio.duration or 0,
-                    title=audio.title or "",
-                    performer=audio.performer or ""
+                uploaded_media = InputMediaUploadedDocument(
+                    file=input_file,
+                    mime_type=audio.mime_type or "audio/mpeg",
+                    attributes=[
+                        DocumentAttributeAudio(
+                            duration=audio.duration or 0,
+                            title=audio.title or "",
+                            performer=audio.performer or "",
+                        ),
+                        DocumentAttributeFilename(file_name=file_name),
+                    ],
                 )
                 media_type = "audio"
                 metadata = {"duration": audio.duration or 0, "title": audio.title or "", "performer": audio.performer or ""}
-                file_id = sent_msg.audio.file_id if sent_msg and sent_msg.audio else None
             else:
-                # Document
-                sent_msg = await client.send_document(BACKUP_GROUP_ID, document=media_source)
+                uploaded_media = InputMediaUploadedDocument(
+                    file=input_file,
+                    mime_type=getattr(media_obj, "mime_type", None) or "application/octet-stream",
+                    attributes=[DocumentAttributeFilename(file_name=file_name)],
+                )
                 media_type = "document"
                 metadata = {}
-                file_id = sent_msg.document.file_id if sent_msg and sent_msg.document else None
-            
-            # Delete the temporary message from backup group
-            if sent_msg:
-                await client.delete_messages(BACKUP_GROUP_ID, sent_msg.id)
-            
-            if file_id:
-                return (file_id, media_type, file_size, metadata)
-            
+
+            staged_raw = await stage_uploaded_media(client, user_id, uploaded_media, log_prefix="[Album]")
+            if staged_raw is not None:
+                staged = StagedMedia(raw_media=staged_raw, kind=media_type, name=file_name, size=file_size)
+                return (staged, media_type, file_size, metadata)
+
             return None
-            
+
         finally:
             # Clean up temp file if used
             if temp_file_path and os.path.exists(temp_file_path):
@@ -3330,7 +2796,7 @@ async def upload_single_media_for_group(client: Client, user_client: Client, tar
 async def process_single_media(client: Client, user_client: Client, target_msg: Message, 
                                 original_message: Message, status_msg: Message, 
                                 current_idx: int, total_count: int):
-    """Process a single media file and upload to backup group. Returns (backup_msg_id, file_name, file_size)."""
+    """Process a single media file and send directly to the user. Returns (sent_msg_id, file_name, file_size)."""
     try:
         user_id = original_message.from_user.id
         
@@ -3502,30 +2968,9 @@ async def process_single_media(client: Client, user_client: Client, target_msg: 
                 attributes=attributes
             )
 
-        # Resolve peer using helper function
-        peer = await get_backup_group_peer(client)
-        
-        if not peer:
-            return None, file_name, file_size
-
-        # Send using raw API
-        updates = await client.invoke(
-            SendMedia(
-                peer=peer,
-                media=media,
-                message="",
-                random_id=random.randint(0, 2**63 - 1)
-            )
-        )
-
-        # Extract message ID from updates
-        backup_msg_id = None
-        for update in updates.updates:
-            if isinstance(update, (UpdateNewMessage, UpdateNewChannelMessage)):
-                backup_msg_id = update.message.id
-                break
-        
-        return backup_msg_id, file_name, file_size
+        # Send directly to the requesting user
+        sent_msg_id = await send_media_direct(client, user_id, media, log_prefix="[Forward]")
+        return sent_msg_id, file_name, file_size
 
     except Exception as e:
         print(f"DEBUG: Error processing media {current_idx}/{total_count}: {e}")

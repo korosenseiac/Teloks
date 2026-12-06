@@ -42,6 +42,7 @@ venv.bak/
 # Telegram Session Files
 *.session
 *.session-journal
+sessions/
 
 # Environment Variables
 .env

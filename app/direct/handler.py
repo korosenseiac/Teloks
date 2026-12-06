@@ -16,14 +16,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from pyrogram import Client
-from pyrogram.enums import ParseMode
 from app.utils.message import safe_edit, clear_reply_markup
-from pyrogram.types import (
-    Message,
-    InputMediaPhoto,
-    InputMediaVideo,
-    InputMediaDocument,
-)
+from pyrogram.types import Message
 from pyrogram.raw.functions.messages import SendMedia
 from pyrogram.raw.functions.upload import SaveFilePart
 from pyrogram.raw.types import (
@@ -39,16 +33,18 @@ from pyrogram.raw.types import (
 )
 from pyrogram.errors import FloodWait
 
-from app.config import BACKUP_GROUP_ID
-from app.database.db import (
-    save_backup_group_cache,
-    get_backup_group_cache,
-    get_user_session,
-    get_user_profile,
-    log_forward,
-)
+from app.bot.session_store import get_user_session
 from app.bot.session_manager import manager
 from app.utils.streamer import upload_stream, SessionInvalidError
+from app.utils.telegram_media import (
+    StagedMedia,
+    build_uploaded_media,
+    extract_msg_id as _extract_msg_id,
+    send_media_direct,
+    send_staged_album,
+    stage_uploaded_media,
+    upload_thumb_bytes,
+)
 from app.utils.media import (
     classify as _classify,
     mime as _mime,
@@ -172,23 +168,6 @@ def extract_direct_urls(text: str) -> List[str]:
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
-
-
-async def _get_backup_group_peer():
-    """Get the backup group peer, caching if needed."""
-    # Try cache first
-    cache = await get_backup_group_cache()
-    if cache and cache.get("group_id"):
-        from pyrogram.raw.types import InputPeerChannel
-        return InputPeerChannel(
-            channel_id=int(str(cache["group_id"]).replace("-100", "")),
-            access_hash=cache.get("access_hash", 0),
-        )
-
-    # Fallback to direct ID
-    from pyrogram.raw.types import InputPeerChannel
-    channel_id = int(str(BACKUP_GROUP_ID).replace("-100", ""))
-    return InputPeerChannel(channel_id=channel_id, access_hash=0)
 
 
 async def _generate_video_thumb(video_path: str, duration_sec: int = 0) -> Optional[bytes]:
@@ -515,182 +494,156 @@ def _append_bytes(path: str, data: bytes) -> None:
         f.write(data)
 
 
-async def _upload_file_to_backup(
+async def _upload_media_for_user(
     bot: Client,
-    user_client: Client,
-    backup_peer,
+    user_client: Optional[Client],
+    user_id: int,
     streamer,
     file_name: str,
     file_size: int,
+    *,
+    stage_only: bool = False,
     tracker: Optional[ProgressTracker] = None,
     thumb_raw: Optional[bytes] = None,
     video_meta: Optional[Dict[str, int]] = None,
     caption: Optional[str] = None,
-) -> Tuple[Optional[int], bool]:
-    """Upload file to backup group (or bot chat if large) and return (message_id, is_sent_to_bot)."""
+) -> Tuple[Optional[StagedMedia], bool]:
+    """Upload *streamer* directly to *user_id* (or stage via UploadMedia for albums).
+
+    - When ``file_size > BOT_MAX_UPLOAD`` and ``user_client`` is available, uploads via
+      ``user_client`` directly into the user's chat with the bot (Option 2) so >2 GB
+      Premium files work without any backup group. Returns ``(StagedMedia, True)``.
+    - Otherwise uploads via ``bot``:
+      - ``stage_only=True``: calls ``messages.UploadMedia`` (no message sent yet) and
+        returns ``(StagedMedia(raw_media=...), False)`` for album delivery.
+      - ``stage_only=False``: sends directly to ``user_id`` via ``messages.SendMedia``
+        and returns ``(StagedMedia(raw_media=None, item_id=msg_id), False)``.
+    """
     try:
         on_ul = tracker.add_uploaded if tracker else None
-        
-        # Bot (non-premium) is limited to BOT_MAX_UPLOAD (~1.95 GiB).
-        # User (premium) can handle up to 8000 parts × 512 KB = 4,194,304,000 bytes.
-        # Route to user_client for anything the bot can't handle.
-        if file_size <= BOT_MAX_UPLOAD:
-            upload_client = bot
-        else:
-            upload_client = user_client
-        
-        # If using user_client, send to the bot instead of the backup group (Option 2)
-        is_sent_to_bot = (upload_client == user_client)
-        upload_peer = bot.me.username if is_sent_to_bot else backup_peer
-        
-        input_file = await upload_stream(upload_client, streamer, file_name, on_upload_chunk=on_ul, is_premium=is_sent_to_bot)
+
+        use_user_client = (file_size > BOT_MAX_UPLOAD and user_client is not None)
+        upload_client = user_client if use_user_client else bot
+        is_sent_to_bot = use_user_client
+
+        input_file = await upload_stream(
+            upload_client,
+            streamer,
+            file_name,
+            on_upload_chunk=on_ul,
+            is_premium=is_sent_to_bot,
+        )
         kind = _classify(file_name)
         mime_type = _mime(file_name)
 
-        if kind == "photo":
-            media = InputMediaUploadedPhoto(file=input_file)
-        elif kind == "video":
-            vm = video_meta or {}
-            duration = vm.get("duration", 0)
-            width = vm.get("width", 0)
-            height = vm.get("height", 0)
-
-            # Upload thumbnail if available
-            thumb_input_file = None
-            if thumb_raw:
-                thumb_input_file = await _upload_thumb_to_telegram(upload_client, thumb_raw)
-                if thumb_input_file:
-                    print(f"[DirectLink] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
-
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[
-                    DocumentAttributeVideo(
-                        duration=duration, w=width, h=height,
-                        supports_streaming=True,
-                    ),
-                    DocumentAttributeFilename(file_name=file_name),
-                ],
-                thumb=thumb_input_file,
+        thumb_input_file = None
+        if kind == "video" and thumb_raw:
+            thumb_input_file = await upload_thumb_bytes(
+                upload_client, thumb_raw, log_prefix="[DirectLink]"
             )
-        else:
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[DocumentAttributeFilename(file_name=file_name)],
-            )
+            if thumb_input_file:
+                print(f"[DirectLink] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
 
-        # Register interceptor future if sending to bot
-        fut = None
-        uid = None
+        media = build_uploaded_media(
+            input_file,
+            file_name,
+            kind,
+            mime_type,
+            thumb_input_file=thumb_input_file,
+            video_meta=video_meta,
+        )
+
         if is_sent_to_bot:
             from app.bot.main import pending_bot_uploads, current_process_slot
             loop = asyncio.get_running_loop()
             fut = loop.create_future()
             me = await user_client.get_me()
             uid = me.id
-            # (file_name, future, job sid) — the sid lets the interceptor prefer
-            # the job that actually asked for this file when two are waiting.
             _slot = current_process_slot()
-            if uid not in pending_bot_uploads:
-                pending_bot_uploads[uid] = []
-            pending_bot_uploads[uid].append((file_name, fut, _slot.sid if _slot else None))
-
-        # Parse caption if provided
-        caption_text = ""
-        caption_entities = None
-        if caption:
-            caption_text, caption_entities = await parse_caption(upload_client, caption)
-
-        # Send to target peer with FloodWait handling
-        for attempt in range(1, 4):
+            pending_bot_uploads.setdefault(uid, []).append(
+                (file_name, fut, _slot.sid if _slot else None)
+            )
             try:
-                # Use resolve_peer ONLY if upload_peer is a string or int (username, chat_id).
-                # If it's already an InputPeer (from backup group), use it directly.
-                target_peer = (
-                    await upload_client.resolve_peer(upload_peer)
-                    if isinstance(upload_peer, (str, int))
-                    else upload_peer
-                )
-                
-                updates = await upload_client.invoke(
-                    SendMedia(
-                        peer=target_peer,
-                        media=media,
-                        message=caption_text,
-                        entities=caption_entities,
-                        random_id=random.randint(0, 2 ** 63 - 1),
-                    )
-                )
-                break
+                caption_text = ""
+                caption_entities = None
+                if caption:
+                    caption_text, caption_entities = await parse_caption(upload_client, caption)
 
-            except FloodWait as fw:
-                wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-                print(f"[DirectLink] FloodWait {wait}s (attempt {attempt}/3)")
-                await asyncio.sleep(wait + 1)
-        else:
-            print(f"[DirectLink] SendMedia failed after retries: {file_name}")
-            return None, is_sent_to_bot
-
-        # Extract message_id
-        msg_id = _extract_msg_id(updates)
-        
-        if is_sent_to_bot:
-            try:
-                bot_msg = await asyncio.wait_for(fut, timeout=120)
-                backup_msg_id = None
-                try:
-                    fw_msg = await bot.forward_messages(
-                        chat_id=BACKUP_GROUP_ID,
-                        from_chat_id=bot_msg.chat.id,
-                        message_ids=bot_msg.id
-                    )
-                    if fw_msg:
-                        backup_msg_id = fw_msg.id
-                except Exception as e:
-                    print(f"[DirectLink] Failed to forward bot message {bot_msg.id}: {e}")
-                
-                if backup_msg_id:
-                    return backup_msg_id, True
+                updates = None
+                for attempt in range(1, 4):
+                    try:
+                        target_peer = await upload_client.resolve_peer(bot.me.username)
+                        updates = await upload_client.invoke(
+                            SendMedia(
+                                peer=target_peer,
+                                media=media,
+                                message=caption_text,
+                                entities=caption_entities,
+                                random_id=random.randint(0, 2 ** 63 - 1),
+                            )
+                        )
+                        break
+                    except FloodWait as fw:
+                        wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
+                        print(f"[DirectLink] FloodWait {wait}s (attempt {attempt}/3)")
+                        await asyncio.sleep(wait + 1)
                 else:
-                    print("[DirectLink] Failed to forward message to backup group")
+                    print(f"[DirectLink] SendMedia failed after retries: {file_name}")
                     return None, True
-            except asyncio.TimeoutError:
-                print("[DirectLink] Timeout waiting for bot to receive the message")
+
+                sent_id = _extract_msg_id(updates)
+                try:
+                    bot_msg = await asyncio.wait_for(fut, timeout=30)
+                    resolved_id = getattr(bot_msg, "id", None) or sent_id or 1
+                except asyncio.TimeoutError:
+                    resolved_id = sent_id or 1
+                return StagedMedia(
+                    raw_media=None,
+                    kind=kind,
+                    name=file_name,
+                    size=file_size,
+                    caption=caption,
+                    item_id=resolved_id,
+                ), True
+            finally:
                 if uid in pending_bot_uploads:
-                    pending_bot_uploads[uid] = [p for p in pending_bot_uploads[uid] if p[1] != fut]
-                return None, True
+                    pending_bot_uploads[uid] = [
+                        p for p in pending_bot_uploads[uid] if p[1] is not fut
+                    ]
+                    if not pending_bot_uploads[uid]:
+                        pending_bot_uploads.pop(uid, None)
 
-        if msg_id:
-            return msg_id, False
+        if stage_only:
+            staged_raw = await stage_uploaded_media(
+                bot, user_id, media, log_prefix="[DirectLink]"
+            )
+            if staged_raw is None:
+                return None, False
+            return StagedMedia(
+                raw_media=staged_raw,
+                kind=kind,
+                name=file_name,
+                size=file_size,
+                caption=caption,
+            ), False
 
-        # Fallback for BACKUP_GROUP_ID directly
-        print(f"[DirectLink] WARNING: Could not extract msg_id, searching recent messages")
-        try:
-            recent = await bot.get_messages(BACKUP_GROUP_ID, list(range(-1, -4, -1)))
-            if not isinstance(recent, list):
-                recent = [recent]
-            for msg in recent:
-                if msg and not getattr(msg, "empty", False):
-                    fname = getattr(msg.document or msg.video, "file_name", None)
-                    if fname == file_name:
-                        return msg.id, False
-        except Exception as e:
-            print(f"[DirectLink] Fallback search failed: {e}")
+        msg_id = await send_media_direct(
+            bot, user_id, media, caption=caption, log_prefix="[DirectLink]"
+        )
+        if not msg_id:
+            return None, False
+        return StagedMedia(
+            raw_media=None,
+            kind=kind,
+            name=file_name,
+            size=file_size,
+            caption=caption,
+            item_id=msg_id,
+        ), False
 
-        return None, False
     except SessionInvalidError as e:
-        # The user_client's session is dead (revoked/deactivated/etc).
-        # Invalidate the cached client + DB session and re-raise so the
-        # outer handler can tell the user to re-login. Do NOT retry here —
-        # retrying with the same dead key is pointless.
         print(f"[DirectLink] Session invalid during upload: {e}")
-        # user_client may be None when this function was called for the
-        # bot-client path (archive photo batches pass user_client=None).
-        # In that case there is nothing to invalidate here.
         if user_client is not None:
-            # Find the user_id owning this client by scanning the cache.
             for uid, cached in manager.clients.items():
                 if cached is user_client:
                     await manager.invalidate(uid)
@@ -705,141 +658,81 @@ async def _upload_file_to_backup(
         return None, False
 
 
-def _extract_msg_id(updates) -> Optional[int]:
-    """Extract message_id from Telegram response."""
-    if isinstance(updates, UpdateShortSentMessage):
-        return updates.id
-    if isinstance(updates, UpdateShort):
-        upd = updates.update
-        if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-            return upd.message.id
-    if hasattr(updates, "updates"):
-        for upd in updates.updates:
-            if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                return upd.message.id
-    return None
-
-
-async def _safe_send(coro_factory, retries: int = 3):
-    """Call coro_factory() with FloodWait handling."""
-    for attempt in range(1, retries + 1):
-        try:
-            return await coro_factory()
-        except FloodWait as fw:
-            wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-            print(f"[DirectLink] FloodWait {wait}s (attempt {attempt}/{retries})")
-            await asyncio.sleep(wait + 1)
-        except Exception as e:
-            print(f"[DirectLink] Error (attempt {attempt}/{retries}): {e}")
-            if attempt < retries:
-                await asyncio.sleep(2)
-    return None
-
-
 async def _send_album_to_user(
     bot: Client,
     user_id: int,
-    items: List[Tuple[int, str, str, int]],
-    delivered_mids: set,
+    items: List[StagedMedia],
+    delivered_ids: set,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
 ) -> None:
     """
-    Send *items* ``(backup_msg_id, kind, name, size)`` to the user as
-    media-group albums (max 8 per album). Tracks delivered message IDs
-    in *delivered_mids*.
+    Send staged *items* to the user as media-group albums (max 8 per album)
+    using ``SendMultiMedia`` (no backup group). Tracks delivered ``item_id``s
+    in *delivered_ids*.
     """
     if not items:
         return
 
     CHUNK = 8
 
-    async def _send_single(mid: int, name: str = "", kind: str = "") -> bool:
-        cap = generate_video_caption(name, exclude_words) if (enable_caption and kind == "video") else None
-        r = await _safe_send(
-            lambda _mid=mid, _cap=cap: bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=BACKUP_GROUP_ID,
-                message_id=_mid,
-                caption=_cap,
-                parse_mode=ParseMode.HTML if _cap else None,
-            )
+    async def _send_single(item: StagedMedia) -> bool:
+        cap = (
+            generate_video_caption(item.name, exclude_words)
+            if (enable_caption and item.kind == "video")
+            else None
+        )
+        r = await send_media_direct(
+            bot, user_id, item.raw_media, caption=cap, log_prefix="[DirectLink]"
         )
         if r:
-            delivered_mids.add(mid)
+            delivered_ids.add(item.item_id)
             return True
         return False
 
     for i in range(0, len(items), CHUNK):
         chunk = items[i : i + CHUNK]
-        chunk_mids = [mid for mid, *_ in chunk]
 
-        backup_msgs = await _safe_send(
-            lambda _ids=chunk_mids: bot.get_messages(BACKUP_GROUP_ID, _ids)
-        )
-        if backup_msgs is None:
-            for mid, kind, name, size in chunk:
-                await _send_single(mid, name, kind)
-                await asyncio.sleep(0.5)
-            continue
-
-        if not isinstance(backup_msgs, list):
-            backup_msgs = [backup_msgs]
-
-        msg_map = {m.id: m for m in backup_msgs if m and not getattr(m, "empty", False)}
         # Partition into consecutive runs by (is_document) so Telegram never
-        # receives an invalid mixed InputMediaDocument + InputMediaPhoto/Video
-        # group while strictly preserving item order.
-        runs: List[Tuple[bool, List[Tuple[int, str, str, int, Any]]]] = []
-        for mid, kind, name, size in chunk:
-            msg = msg_map.get(mid)
-            if not msg:
-                continue
-            if msg.photo:
-                media_obj = InputMediaPhoto(msg.photo.file_id)
-                is_doc = False
-            elif msg.video:
-                cap = generate_video_caption(name, exclude_words) if enable_caption else None
-                media_obj = InputMediaVideo(msg.video.file_id, caption=cap, parse_mode=ParseMode.HTML if cap else None)
-                is_doc = False
-            elif msg.document:
-                media_obj = InputMediaDocument(msg.document.file_id)
-                is_doc = True
-            else:
-                continue
+        # receives an invalid mixed document + photo/video group while strictly
+        # preserving item order.
+        runs: List[Tuple[bool, List[Tuple[StagedMedia, Optional[str]]]]] = []
+        for item in chunk:
+            is_doc = item.kind not in ("photo", "video")
+            cap = (
+                generate_video_caption(item.name, exclude_words)
+                if (enable_caption and item.kind == "video")
+                else None
+            )
             if runs and runs[-1][0] == is_doc:
-                runs[-1][1].append((mid, kind, name, size, media_obj))
+                runs[-1][1].append((item, cap))
             else:
-                runs.append((is_doc, [(mid, kind, name, size, media_obj)]))
-
-        if not runs:
-            for mid, kind, name, size in chunk:
-                await _send_single(mid, name, kind)
-                await asyncio.sleep(0.5)
-            continue
+                runs.append((is_doc, [(item, cap)]))
 
         for _, run_entries in runs:
-            media_list = [entry[4] for entry in run_entries]
-            valid_mids = [entry[0] for entry in run_entries]
-            if len(media_list) == 1:
-                mid0, kind0, name0, _, _ = run_entries[0]
-                await _send_single(mid0, name0, kind0)
+            if len(run_entries) == 1:
+                await _send_single(run_entries[0][0])
             else:
-                r = await _safe_send(
-                    lambda _ml=media_list: bot.send_media_group(user_id, _ml)
+                run_items = [entry[0] for entry in run_entries]
+                run_caps = [entry[1] for entry in run_entries]
+                actual = await send_staged_album(
+                    bot,
+                    user_id,
+                    run_items,
+                    captions=run_caps,
+                    log_prefix="[DirectLink]",
                 )
-                if r:
-                    actual = len(r) if isinstance(r, list) else 0
-                    if actual == len(media_list):
-                        delivered_mids.update(valid_mids)
+                if actual > 0:
+                    if actual >= len(run_items):
+                        delivered_ids.update(it.item_id for it in run_items)
                     else:
-                        print(f"[DirectLink] Album partial: sent {actual}/{len(media_list)}")
-                        for vm in valid_mids[:actual]:
-                            delivered_mids.add(vm)
+                        print(f"[DirectLink] Album partial: sent {actual}/{len(run_items)}")
+                        for it in run_items[:actual]:
+                            delivered_ids.add(it.item_id)
                 else:
                     print("[DirectLink] Album send failed, falling back to individual sends")
-                    for mid, kind, name, size, _ in run_entries:
-                        await _send_single(mid, name, kind)
+                    for it in run_items:
+                        await _send_single(it)
                         await asyncio.sleep(0.5)
 
         await asyncio.sleep(1.5)
@@ -848,7 +741,7 @@ async def _send_album_to_user(
 async def _deliver_to_user_multi(
     bot: Client,
     user_id: int,
-    uploaded: List[Tuple[int, str, str, int]],
+    uploaded: List[StagedMedia],
     status_msg: Message,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
@@ -857,7 +750,7 @@ async def _deliver_to_user_multi(
     preserve_order: bool = False,
 ) -> Tuple[int, int]:
     """
-    Deliver all uploaded backup-group files to the user.
+    Deliver all staged media files directly to the user.
 
     When ``send_single`` is False and ``preserve_order`` is False (default,
     used by archives), photos are sent as album(s) first, then videos as
@@ -876,70 +769,70 @@ async def _deliver_to_user_multi(
 
     await safe_edit(status_msg, "⬆️ Menghantar ke anda…")
 
-    delivered_mids: set = set()
+    delivered_ids: set = set()
 
-    async def _send_single_item(mid: int, name: str = "", kind: str = "") -> bool:
-        cap = generate_video_caption(name, exclude_words) if (enable_caption and kind == "video") else None
-        r = await _safe_send(
-            lambda _mid=mid, _cap=cap: bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=BACKUP_GROUP_ID,
-                message_id=_mid,
-                caption=_cap,
-                parse_mode=ParseMode.HTML if _cap else None,
-            )
+    async def _send_single_item(item: StagedMedia) -> bool:
+        cap = (
+            generate_video_caption(item.name, exclude_words)
+            if (enable_caption and item.kind == "video")
+            else None
+        )
+        r = await send_media_direct(
+            bot, user_id, item.raw_media, caption=cap, log_prefix="[DirectLink]"
         )
         if r:
-            delivered_mids.add(mid)
+            delivered_ids.add(item.item_id)
             return True
         return False
 
     if send_single:
-        for idx_item, (mid, k, n, s) in enumerate(uploaded):
-            await _send_single_item(mid, n, k)
+        for idx_item, item in enumerate(uploaded):
+            await _send_single_item(item)
             if idx_item + 1 < len(uploaded):
                 await asyncio.sleep(0.5)
     elif preserve_order:
-        album_run: List[Tuple[int, str, str, int]] = []
+        album_run: List[StagedMedia] = []
         for item in uploaded:
-            mid, k, n, s = item
-            if k in ("photo", "video"):
+            if item.kind in ("photo", "video"):
                 album_run.append(item)
             else:
                 if album_run:
                     await _send_album_to_user(
-                        bot, user_id, album_run, delivered_mids,
+                        bot, user_id, album_run, delivered_ids,
                         enable_caption=enable_caption,
                         exclude_words=exclude_words,
                     )
                     album_run.clear()
-                await _send_single_item(mid, n, k)
+                await _send_single_item(item)
                 await asyncio.sleep(0.5)
         if album_run:
             await _send_album_to_user(
-                bot, user_id, album_run, delivered_mids,
+                bot, user_id, album_run, delivered_ids,
                 enable_caption=enable_caption,
                 exclude_words=exclude_words,
             )
     else:
-        photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
-        videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
-        others = [(mid, k, n, s) for mid, k, n, s in uploaded
-                  if k not in ("photo", "video")]
+        photos = [it for it in uploaded if it.kind == "photo"]
+        videos = [it for it in uploaded if it.kind == "video"]
+        others = [it for it in uploaded if it.kind not in ("photo", "video")]
 
         # Send: photos album first
-        await _send_album_to_user(bot, user_id, photos, delivered_mids, enable_caption=False)
+        await _send_album_to_user(bot, user_id, photos, delivered_ids, enable_caption=False)
 
         # Send: videos album next
-        await _send_album_to_user(bot, user_id, videos, delivered_mids, enable_caption=enable_caption, exclude_words=exclude_words)
+        await _send_album_to_user(
+            bot, user_id, videos, delivered_ids,
+            enable_caption=enable_caption,
+            exclude_words=exclude_words,
+        )
 
         # Send: anything else individually
-        for mid, k, n, s in others:
-            await _send_single_item(mid, n, k)
+        for item in others:
+            await _send_single_item(item)
             await asyncio.sleep(0.5)
 
     # Safety net — resend anything not confirmed delivered, preserving exact order
-    missing_items = [item for item in uploaded if item[0] not in delivered_mids]
+    missing_items = [item for item in uploaded if item.item_id not in delivered_ids]
 
     if missing_items:
         print(
@@ -947,17 +840,18 @@ async def _deliver_to_user_multi(
             "confirmed delivered, resending individually"
         )
         await asyncio.sleep(2)
-        for mid, kind, name, size in missing_items:
-            await _send_single_item(mid, name, kind)
+        for item in missing_items:
+            await _send_single_item(item)
             await asyncio.sleep(1)
 
     total_to_send = len(uploaded)
-    sent_count = len(delivered_mids)
+    sent_count = len(delivered_ids)
 
     if finalize_status:
         if sent_count < total_to_send:
             try:
-                await safe_edit(status_msg, 
+                await safe_edit(
+                    status_msg,
                     f"⚠️ Selesai! {sent_count}/{total_to_send} fail berjaya dihantar."
                 )
             except Exception:
@@ -969,39 +863,6 @@ async def _deliver_to_user_multi(
                 pass
 
     return sent_count, total_to_send
-
-
-async def _send_to_user(
-    bot: Client,
-    user_id: int,
-    msg_id: int,
-    is_sent_to_bot: bool,
-    caption: Optional[str] = None,
-) -> bool:
-    """Deliver file to user and ensure it's in the backup group."""
-    try:
-        if is_sent_to_bot:
-            # The file was uploaded by the user_client directly to the bot chat.
-            # It's already fully visible to the user as if they sent it themselves.
-            # `_upload_file_to_backup` has ALSO already forwarded it to the backup group.
-            # We don't need to do any further forwarding here.
-            return True
-        else:
-            # File is in backup group. Copy to user.
-            r = await _safe_send(
-                lambda: bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=BACKUP_GROUP_ID,
-                    message_id=msg_id,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML if caption else None,
-                ),
-                retries=3,
-            )
-            return r is not None
-    except Exception as e:
-        print(f"[DirectLink] Failed to send to user: {e}")
-        return False
 
 
 
@@ -1087,7 +948,6 @@ async def _download_archive_to_temp(
 async def _handle_archive(
     bot: Client,
     direct_client: DirectLinkClient,
-    backup_peer,
     message: Message,
     status_msg: Message,
     user_id: int,
@@ -1100,7 +960,7 @@ async def _handle_archive(
     exclude_words: Optional[str] = None,
     status_markup=None,
     send_single: bool = False,
-    collect_into: Optional[List[Tuple[int, str, str, int]]] = None,
+    collect_into: Optional[List[StagedMedia]] = None,
     finalize_status: bool = True,
 ) -> int:
     """Download archive, extract media ONE AT A TIME, upload each, and deliver to user.
@@ -1170,8 +1030,8 @@ async def _handle_archive(
             f"📤 Memuat naik {total_files} fail {media_label} ke Telegram…"
         )
 
-        # ----- Phase 3: Extract & upload (photos parallel, videos sequential) -----
-        uploaded: List[Tuple[int, str, str, int]] = []
+        # ----- Phase 3: Extract & stage (photos parallel, videos sequential) -----
+        uploaded: List[StagedMedia] = []
         MAX_RETRIES = 3
         idx = 0
 
@@ -1275,18 +1135,19 @@ async def _handle_archive(
                         print(f"[DirectArchive] Skipping oversized photo: {entry['name']} ({_human_bytes(entry['size'])})")
                         return None
 
-                    _bmid = None
+                    _staged = None
                     for _att in range(1, MAX_RETRIES + 1):
                         streamer = FileStreamer(
                             entry["path"], entry["name"],
                             on_download_chunk=_batch_add_dl,
                         )
-                        _bmid, _is_sent_to_bot = await _upload_file_to_backup(
-                            bot, None, backup_peer, streamer,
+                        _staged, _is_sent_to_bot = await _upload_media_for_user(
+                            bot, None, user_id, streamer,
                             entry["name"], entry["size"],
+                            stage_only=True,
                             tracker=_ul_proxy,
                         )
-                        if _bmid:
+                        if _staged:
                             break
                         if _att < MAX_RETRIES:
                             await asyncio.sleep(1)
@@ -1298,9 +1159,7 @@ async def _handle_archive(
 
                     _batch_state["done"] += 1
                     await asyncio.sleep(0.3)
-                    if _bmid:
-                        return (_bmid, entry["kind"], entry["name"], entry["size"])
-                    return None
+                    return _staged
 
             results = await asyncio.gather(
                 *[_upload_one_photo(e) for e in batch],
@@ -1383,21 +1242,22 @@ async def _handle_archive(
                 )
                 tracker.start()
 
-                bmid = None
+                staged = None
                 for attempt in range(1, MAX_RETRIES + 1):
                     streamer = FileStreamer(
                         mf["path"], mf["name"],
                         on_download_chunk=tracker.add_downloaded,
                     )
-                    bmid, _is_sent_to_bot = await _upload_file_to_backup(
-                        bot, None, backup_peer, streamer,
+                    staged, _is_sent_to_bot = await _upload_media_for_user(
+                        bot, None, user_id, streamer,
                         mf["name"], mf["size"],
+                        stage_only=True,
                         tracker=tracker,
                         thumb_raw=thumb_raw,
                         video_meta=video_meta,
                         caption=vid_caption,
                     )
-                    if bmid:
+                    if staged:
                         break
                     if attempt < MAX_RETRIES:
                         tracker.downloaded = 0
@@ -1408,8 +1268,8 @@ async def _handle_archive(
 
                 await tracker.stop()
 
-                if bmid:
-                    uploaded.append((bmid, mf["kind"], mf["name"], mf["size"]))
+                if staged:
+                    uploaded.append(staged)
                 
                 try:
                     os.remove(mf["path"])
@@ -1500,16 +1360,6 @@ async def direct_link_handler(bot: Client, message: Message) -> None:
     user_client = await manager.get_client(user_id)
     if not user_client:
         await message.reply_text("❌ Sesi tidak sah. Sila login semula.")
-        return
-
-    # Check if user has completed profile setup
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\n"
-            "Sila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**"
-        )
         return
 
     # Extract URL(s) and inline modifiers from message
@@ -1706,13 +1556,6 @@ async def process_direct_download(
         size_limit = MAX_FILE_SIZE_PREMIUM if is_premium else MAX_FILE_SIZE
         hard_limit = 10 * 1024 * 1024 * 1024  # 10 GB limit for archives
 
-        # Get backup group peer once for the whole job
-        try:
-            backup_peer = await _get_backup_group_peer()
-        except Exception as e:
-            await safe_edit(status_msg, f"❌ Gagal mendapat backup group: {e}")
-            return
-
         # Load user-provided custom thumbnail once if present
         custom_thumb_raw = await _load_custom_thumb_from_message(bot, message, status_msg)
 
@@ -1770,7 +1613,7 @@ async def process_direct_download(
 
             if is_arch:
                 await _handle_archive(
-                    bot, direct_client, backup_peer, message, status_msg,
+                    bot, direct_client, message, status_msg,
                     user_id, final_url, file_name, file_size,
                     skip_non_videos=skip_non_videos,
                     is_premium=is_premium,
@@ -1877,8 +1720,9 @@ async def process_direct_download(
 
                                 part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
 
-                                msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                                    bot, user_client, backup_peer, part_streamer, part_filename, part_size,
+                                staged, _is_sent_to_bot = await _upload_media_for_user(
+                                    bot, user_client, user_id, part_streamer, part_filename, part_size,
+                                    stage_only=False,
                                     tracker=part_tracker,
                                     thumb_raw=part_thumb,
                                     video_meta=part_meta,
@@ -1888,27 +1732,12 @@ async def process_direct_download(
                                 if hasattr(part_streamer, "close"):
                                     await part_streamer.close()
 
-                                if not msg_id:
+                                if not staged:
                                     await part_tracker.stop(f"❌ Gagal memuat naik bahagian {part_num}.")
                                     return
 
-                                await part_tracker.stop(f"⬆️ Menghantar bahagian {part_num}/{num_parts}…")
-                                delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=part_caption)
-
-                                if delivered:
-                                    delivered_count += 1
-                                    try:
-                                        channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                                        link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
-                                        await log_forward(
-                                            message.from_user.username or "Unknown",
-                                            msg_id,
-                                            part_size,
-                                            f"DirectLink/{part_filename}",
-                                            link
-                                        )
-                                    except Exception as e:
-                                        print(f"[DirectLink] Part logging error: {e}")
+                                await part_tracker.stop()
+                                delivered_count += 1
 
                                 if os.path.exists(part_path):
                                     try:
@@ -1957,8 +1786,9 @@ async def process_direct_download(
             video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
 
             try:
-                msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                    bot, user_client, backup_peer, streamer, file_name, file_size,
+                staged, _is_sent_to_bot = await _upload_media_for_user(
+                    bot, user_client, user_id, streamer, file_name, file_size,
+                    stage_only=False,
                     tracker=tracker,
                     thumb_raw=thumb_raw,
                     video_meta=video_meta,
@@ -1975,40 +1805,22 @@ async def process_direct_download(
                     print(f"[DirectLink] Cleanup error: {e}")
                 temp_video_path = None
 
-            if not msg_id:
-                await tracker.stop("❌ Gagal memuat naik ke grup sandaran.")
+            if not staged:
+                await tracker.stop("❌ Gagal memuat naik fail ke Telegram.")
                 return
 
-            await tracker.stop("⬆️ Menghantar ke anda…")
-            delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=video_caption)
-
-            if delivered:
-                try:
-                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                    link = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
-                    await log_forward(
-                        message.from_user.username or "Unknown",
-                        msg_id,
-                        file_size,
-                        f"DirectLink/{file_name}",
-                        link
-                    )
-                except Exception as e:
-                    print(f"[DirectLink] Logging error: {e}")
-
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
-            else:
-                await safe_edit(status_msg, "⚠️ Selesai! Fail telah dimuat naik ke grup sandaran tetapi gagal dihantar.")
+            await tracker.stop()
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
             return
 
         # ------------------------------------------------------------------
         # Multi-link flow (album by default, individual messages with /single)
         # ------------------------------------------------------------------
         total_links = len(resolved_urls)
-        ordered_bucket: List[Tuple[int, int, Tuple[int, str, str, int]]] = []
+        ordered_bucket: List[Tuple[int, int, StagedMedia]] = []
         delivered_count = 0
         skipped_count = 0
         errors: List[str] = []
@@ -2081,7 +1893,7 @@ async def process_direct_download(
                 if is_arch:
                     if send_single:
                         arch_count = await _handle_archive(
-                            bot, direct_client, backup_peer, message, status_msg,
+                            bot, direct_client, message, status_msg,
                             user_id, final_url, file_name, file_size,
                             skip_non_videos=skip_non_videos,
                             is_premium=is_premium,
@@ -2097,9 +1909,9 @@ async def process_direct_download(
                         else:
                             errors.append(f"Pautan {link_idx} (`{file_name}`): tiada media berjaya dimuat naik daripada arkib")
                     else:
-                        arch_items: List[Tuple[int, str, str, int]] = []
+                        arch_items: List[StagedMedia] = []
                         arch_count = await _handle_archive(
-                            bot, direct_client, backup_peer, message, status_msg,
+                            bot, direct_client, message, status_msg,
                             user_id, final_url, file_name, file_size,
                             skip_non_videos=skip_non_videos,
                             is_premium=is_premium,
@@ -2211,8 +2023,9 @@ async def process_direct_download(
                                 part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
 
                                 try:
-                                    msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                                        bot, user_client, backup_peer, part_streamer, part_filename, part_size,
+                                    staged_part, is_sent_to_bot = await _upload_media_for_user(
+                                        bot, user_client, user_id, part_streamer, part_filename, part_size,
+                                        stage_only=(not send_single),
                                         tracker=part_tracker,
                                         thumb_raw=part_thumb,
                                         video_meta=part_meta,
@@ -2229,34 +2042,14 @@ async def process_direct_download(
                                     except OSError:
                                         pass
 
-                                if not msg_id:
+                                if not staged_part:
                                     errors.append(f"Pautan {link_idx}: gagal muat naik bahagian {part_num}")
                                     continue
 
-                                try:
-                                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                                    link_str = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
-                                    await log_forward(
-                                        message.from_user.username or "Unknown",
-                                        msg_id,
-                                        part_size,
-                                        f"DirectLink/{part_filename}",
-                                        link_str,
-                                    )
-                                except Exception as e:
-                                    print(f"[DirectLink] Part logging error: {e}")
-
-                                if send_single:
-                                    delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=part_caption)
-                                    if delivered:
-                                        delivered_count += 1
-                                    else:
-                                        errors.append(f"Pautan {link_idx}: gagal hantar bahagian {part_num}")
+                                if send_single or is_sent_to_bot:
+                                    delivered_count += 1
                                 else:
-                                    if is_sent_to_bot:
-                                        delivered_count += 1
-                                    else:
-                                        ordered_bucket.append((link_idx, part_num, (msg_id, "video", part_filename, part_size)))
+                                    ordered_bucket.append((link_idx, part_num, staged_part))
                         finally:
                             if os.path.exists(split_dir):
                                 shutil.rmtree(split_dir, ignore_errors=True)
@@ -2289,8 +2082,9 @@ async def process_direct_download(
 
                 video_caption = generate_video_caption(file_name, exclude_words) if (enable_caption and is_video) else None
                 try:
-                    msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                        bot, user_client, backup_peer, streamer, file_name, file_size,
+                    staged_item, is_sent_to_bot = await _upload_media_for_user(
+                        bot, user_client, user_id, streamer, file_name, file_size,
+                        stage_only=(not send_single),
                         tracker=tracker,
                         thumb_raw=thumb_raw,
                         video_meta=video_meta,
@@ -2310,36 +2104,19 @@ async def process_direct_download(
                         print(f"[DirectLink] Cleanup error: {e}")
                     temp_video_path = None
 
-                if not msg_id:
-                    errors.append(f"Pautan {link_idx} (`{file_name}`): gagal memuat naik ke grup sandaran")
+                if not staged_item:
+                    errors.append(f"Pautan {link_idx} (`{file_name}`): gagal memuat naik fail")
                     continue
 
-                try:
-                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                    link_str = f"https://t.me/c/{channel_id_str}/{msg_id}" if not is_sent_to_bot else None
-                    await log_forward(
-                        message.from_user.username or "Unknown",
-                        msg_id,
-                        file_size,
-                        f"DirectLink/{file_name}",
-                        link_str,
-                    )
-                except Exception as e:
-                    print(f"[DirectLink] Logging error: {e}")
-
                 if send_single:
-                    delivered = await _send_to_user(bot, user_id, msg_id, is_sent_to_bot, caption=video_caption)
-                    if delivered:
-                        delivered_count += 1
-                    else:
-                        errors.append(f"Pautan {link_idx} (`{file_name}`): gagal dihantar ke anda")
+                    delivered_count += 1
                     if link_idx < total_links:
                         await asyncio.sleep(0.5)
                 else:
                     if is_sent_to_bot:
                         delivered_count += 1
                     else:
-                        ordered_bucket.append((link_idx, 0, (msg_id, _classify(file_name), file_name, file_size)))
+                        ordered_bucket.append((link_idx, 0, staged_item))
 
             except (asyncio.CancelledError, SessionInvalidError, WarpProxyError):
                 raise

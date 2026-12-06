@@ -38,7 +38,7 @@ AFFECTED_FEATURES: tuple[str, ...] = ("Direct", "Torrent", "MediaFire", "HLS")
 
 # In-memory cache of the persisted ON/OFF toggle (scoped by state_file path)
 _proxy_enabled: Optional[bool] = None
-_db_synced: bool = False
+_state_loaded: bool = False
 _cached_state_file: Optional[str] = None
 _managed_proc: Optional[subprocess.Popen] = None
 _state_lock: Optional[asyncio.Lock] = None
@@ -67,9 +67,9 @@ def _get_service_lock() -> asyncio.Lock:
 
 def reset_runtime_state() -> None:
     """Reset in-memory state cache (primarily for tests)."""
-    global _proxy_enabled, _db_synced, _cached_state_file
+    global _proxy_enabled, _state_loaded, _cached_state_file
     _proxy_enabled = None
-    _db_synced = False
+    _state_loaded = False
     _cached_state_file = None
 
 
@@ -201,11 +201,8 @@ def _write_file_atomic(path: str, content: str, mode: int = 0o600) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Local & MongoDB persistent state
+# Local persistent state
 # ---------------------------------------------------------------------------
-
-def _has_mongo_uri() -> bool:
-    return bool(str(getattr(app_config, "MONGO_URI", "") or "").strip())
 
 
 def _read_local_state(cfg: WarpConfig) -> Optional[dict[str, Any]]:
@@ -241,28 +238,11 @@ def _write_local_state(
 
 
 async def load_proxy_state(cfg: Optional[WarpConfig] = None) -> bool:
-    """Load persisted WARP ON/OFF state from MongoDB, falling back to local ``state.json``."""
-    global _proxy_enabled, _db_synced, _cached_state_file
+    """Load persisted WARP ON/OFF state from local ``state.json``."""
+    global _proxy_enabled, _state_loaded, _cached_state_file
     cfg = cfg or get_warp_config()
 
     async with _get_state_lock():
-        db_doc: Optional[dict[str, Any]] = None
-        if _has_mongo_uri():
-            try:
-                from app.database.db import get_warp_proxy_state
-
-                db_doc = await asyncio.wait_for(get_warp_proxy_state(), timeout=3.0)
-            except Exception as exc:
-                logger.warning("WARP DB state load failed (using local fallback): %s", exc)
-
-        if isinstance(db_doc, dict) and "enabled" in db_doc:
-            enabled = bool(db_doc["enabled"])
-            _proxy_enabled = enabled
-            _db_synced = True
-            _cached_state_file = cfg.state_file
-            _write_local_state(cfg, enabled)
-            return enabled
-
         local = _read_local_state(cfg)
         if isinstance(local, dict) and "enabled" in local:
             enabled = bool(local["enabled"])
@@ -270,7 +250,7 @@ async def load_proxy_state(cfg: Optional[WarpConfig] = None) -> bool:
             enabled = False
 
         _proxy_enabled = enabled
-        _db_synced = True
+        _state_loaded = True
         _cached_state_file = cfg.state_file
         return enabled
 
@@ -280,43 +260,29 @@ async def _persist_proxy_state(
     cfg: WarpConfig,
     meta: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, Optional[str]]:
-    global _proxy_enabled, _db_synced, _cached_state_file
+    global _proxy_enabled, _state_loaded, _cached_state_file
     enabled_bool = bool(enabled)
 
     async with _get_state_lock():
         _proxy_enabled = enabled_bool
-        _db_synced = True
+        _state_loaded = True
         _cached_state_file = cfg.state_file
-        _write_local_state(cfg, enabled_bool, meta=meta)
-
-        if not _has_mongo_uri():
-            return (False, None)
-
-        try:
-            from app.database.db import save_warp_proxy_state
-
-            await asyncio.wait_for(
-                save_warp_proxy_state(enabled_bool, meta=meta),
-                timeout=4.0,
-            )
-            return (True, None)
-        except Exception as exc:
-            logger.warning("WARP DB state save failed (saved locally only): %s", exc)
-            return (False, str(exc))
+        saved = _write_local_state(cfg, enabled_bool, meta=meta)
+        return (saved, None if saved else "Failed to write local WARP state file")
 
 
 def is_proxy_enabled(cfg: Optional[WarpConfig] = None) -> bool:
     """Fast synchronous check for whether WARP proxy routing is currently ON.
 
-    Lazily initializes from local ``state.json`` if async DB sync has not yet run.
+    Lazily initializes from local ``state.json`` if async load has not yet run.
     """
-    global _proxy_enabled, _cached_state_file, _db_synced
+    global _proxy_enabled, _cached_state_file, _state_loaded
     resolved_cfg = cfg or get_warp_config()
     if _proxy_enabled is not None and _cached_state_file == resolved_cfg.state_file:
         return _proxy_enabled
 
     if _cached_state_file is not None and _cached_state_file != resolved_cfg.state_file:
-        _db_synced = False
+        _state_loaded = False
 
     local = _read_local_state(resolved_cfg)
     if isinstance(local, dict) and "enabled" in local:
@@ -327,9 +293,9 @@ def is_proxy_enabled(cfg: Optional[WarpConfig] = None) -> bool:
 
 
 async def is_proxy_enabled_async(cfg: Optional[WarpConfig] = None) -> bool:
-    """Return whether WARP proxy routing is ON, syncing persisted DB state once."""
+    """Return whether WARP proxy routing is ON, loading local persisted state once."""
     resolved_cfg = cfg or get_warp_config()
-    if not _db_synced or _cached_state_file != resolved_cfg.state_file:
+    if not _state_loaded or _cached_state_file != resolved_cfg.state_file:
         return await load_proxy_state(resolved_cfg)
     return bool(_proxy_enabled)
 
@@ -970,13 +936,13 @@ async def enable_proxy(cfg: Optional[WarpConfig] = None) -> WarpActionResult:
                 status=status,
             )
 
-    db_saved, db_error = await _persist_proxy_state(
+    saved, save_error = await _persist_proxy_state(
         True,
         cfg,
         meta={"socks5_url": cfg.socks5_url, "http_url": cfg.http_url},
     )
     status = await get_warp_status(check_trace=False, cfg=cfg)
-    note = "" if db_saved or not _has_mongo_uri() else f" (DB warning: {db_error}; saved locally)"
+    note = "" if saved else f" (State save warning: {save_error})"
     return WarpActionResult(
         ok=True,
         enabled=True,
@@ -993,9 +959,9 @@ async def enable_proxy(cfg: Optional[WarpConfig] = None) -> WarpActionResult:
 async def disable_proxy(cfg: Optional[WarpConfig] = None) -> WarpActionResult:
     """Turn WARP proxy routing OFF persistently (preserving wireproxy installation)."""
     cfg = cfg or get_warp_config()
-    db_saved, db_error = await _persist_proxy_state(False, cfg)
+    saved, save_error = await _persist_proxy_state(False, cfg)
     status = await get_warp_status(check_trace=False, cfg=cfg)
-    note = "" if db_saved or not _has_mongo_uri() else f" (DB warning: {db_error}; saved locally)"
+    note = "" if saved else f" (State save warning: {save_error})"
     return WarpActionResult(
         ok=True,
         enabled=False,

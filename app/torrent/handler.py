@@ -6,9 +6,8 @@ Flow
 ----
 1. User sends a magnet URI, a .torrent file, or an HTTP link to a .torrent.
 2. aria2c downloads the torrent to a temp directory.
-3. Each supported media file is stream-uploaded to Telegram backup group.
-4. Files are forwarded/copied to the user.
-5. Temp directory is cleaned up.
+3. Each supported media file is stream-uploaded directly to the user.
+4. Temp directory is cleaned up.
 
 Memory-safe:
   - aria2c runs as a separate process (isolated memory).
@@ -29,36 +28,22 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from pyrogram import Client
-from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 from pyrogram.raw.functions.messages import SendMedia
-from pyrogram.raw.functions.upload import SaveFilePart
-from pyrogram.raw.types import (
-    DocumentAttributeFilename,
-    DocumentAttributeVideo,
-    InputMediaUploadedDocument,
-    InputMediaUploadedPhoto,
-    InputFile,
-    UpdateNewChannelMessage,
-    UpdateNewMessage,
-    UpdateShort,
-    UpdateShortSentMessage,
-)
-from pyrogram.types import (
-    Message,
-    InputMediaPhoto,
-    InputMediaVideo,
-    InputMediaDocument,
-)
+from pyrogram.types import Message
 
 from app.config import (
-    BACKUP_GROUP_ID,
     TORRENT_MAX_SIZE,
     TORRENT_STALL_TIMEOUT,
     TORRENT_TOTAL_TIMEOUT,
 )
-from app.database.db import log_forward, get_user_session, get_user_profile
+from app.bot.session_store import get_user_session
 from app.utils.streamer import upload_stream, SessionInvalidError
+from app.utils.telegram_media import (
+    build_uploaded_media,
+    extract_msg_id as _extract_msg_id,
+    upload_thumb_bytes,
+)
 from app.utils.media import (
     PHOTO_EXTS, VIDEO_EXTS, AUDIO_EXTS,
     MAX_FILE_SIZE, MAX_FILE_SIZE_PREMIUM,
@@ -132,21 +117,6 @@ def _format_size(b: int) -> str:
 def _is_uploadable(name: str) -> bool:
     """Return True if the file extension is in the allowed upload set."""
     return _ext(name) in _UPLOADABLE_EXTS
-
-
-def _extract_msg_id(updates) -> Optional[int]:
-    """Dig out the message_id from Telegram's polymorphic Updates response."""
-    if isinstance(updates, UpdateShortSentMessage):
-        return updates.id
-    if isinstance(updates, UpdateShort):
-        upd = updates.update
-        if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-            return upd.message.id
-    if hasattr(updates, "updates"):
-        for upd in updates.updates:
-            if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                return upd.message.id
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -364,38 +334,14 @@ async def extract_user_thumbnail(bot: Client, message: Message) -> Optional[byte
                 pass
 
 
-async def _upload_thumb_to_telegram(
-    bot: Client, thumb_raw: bytes
-) -> Optional[InputFile]:
-    """Upload thumbnail bytes via SaveFilePart and return an InputFile."""
-    try:
-        thumb_file_id = random.randint(0, 2 ** 63 - 1)
-        await bot.invoke(
-            SaveFilePart(
-                file_id=thumb_file_id,
-                file_part=0,
-                bytes=thumb_raw,
-            )
-        )
-        return InputFile(
-            id=thumb_file_id,
-            parts=1,
-            name="thumb.jpg",
-            md5_checksum="",
-        )
-    except Exception as e:
-        print(f"[Torrent] _upload_thumb_to_telegram error: {e}")
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Upload a single file to the backup group
+# Upload a single file directly to the user's chat with the bot (Option 2)
 # ---------------------------------------------------------------------------
 
-async def _upload_file_to_backup(
+async def _upload_file_to_user(
     bot: Client,
     user_client: Client,
-    backup_peer,
+    user_id: int,
     streamer,
     file_name: str,
     file_size: int,
@@ -403,145 +349,87 @@ async def _upload_file_to_backup(
     thumb_raw: Optional[bytes] = None,
     video_meta: Optional[Dict[str, int]] = None,
     caption: Optional[str] = None,
-) -> Tuple[Optional[int], bool]:
-    """Upload *streamer* to backup group. Returns (message_id, is_sent_to_bot)."""
+) -> Optional[int]:
+    """Upload *streamer* via user_client directly into the user's chat with the bot (Option 2).
+
+    Returns the delivered message_id, or None on failure.
+    """
     try:
         on_ul = tracker.add_uploaded if tracker else None
-        
-        # User requested Option 2 (user client -> bot chat) for ALL files
         upload_client = user_client
-        
-        # If using user_client, send to the bot instead of the backup group (Option 2)
-        is_sent_to_bot = (upload_client == user_client)
-        upload_peer = bot.me.username if is_sent_to_bot else backup_peer
-        
-        input_file = await upload_stream(upload_client, streamer, file_name, on_upload_chunk=on_ul, is_premium=True)
+
+        input_file = await upload_stream(
+            upload_client, streamer, file_name, on_upload_chunk=on_ul, is_premium=True
+        )
 
         kind = _classify(file_name)
         mime_type = _mime(file_name)
 
-        if kind == "photo":
-            media = InputMediaUploadedPhoto(file=input_file)
-        elif kind == "video":
-            vm = video_meta or {}
-            thumb_input_file = None
-            if thumb_raw:
-                thumb_input_file = await _upload_thumb_to_telegram(upload_client, thumb_raw)
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[
-                    DocumentAttributeVideo(
-                        duration=vm.get("duration", 0),
-                        w=vm.get("width", 0),
-                        h=vm.get("height", 0),
-                        supports_streaming=True,
-                    ),
-                    DocumentAttributeFilename(file_name=file_name),
-                ],
-                thumb=thumb_input_file,
-            )
-        else:
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[DocumentAttributeFilename(file_name=file_name)],
-            )
+        thumb_input_file = None
+        if kind == "video" and thumb_raw:
+            thumb_input_file = await upload_thumb_bytes(upload_client, thumb_raw, log_prefix="[Torrent]")
 
-        # Register interceptor future if sending to bot
-        fut = None
-        uid = None
-        if is_sent_to_bot:
-            from app.bot.main import pending_bot_uploads, current_process_slot
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            me = await user_client.get_me()
-            uid = me.id
-            # (file_name, future, job sid) — see the interceptor in app/bot/main.py
-            _slot = current_process_slot()
-            if uid not in pending_bot_uploads:
-                pending_bot_uploads[uid] = []
-            pending_bot_uploads[uid].append((file_name, fut, _slot.sid if _slot else None))
+        media = build_uploaded_media(
+            input_file,
+            file_name,
+            kind,
+            mime_type,
+            thumb_input_file=thumb_input_file,
+            video_meta=video_meta,
+        )
 
-        # Parse caption if provided
-        caption_text = ""
-        caption_entities = None
-        if caption:
-            caption_text, caption_entities = await parse_caption(upload_client, caption)
+        # Register interceptor future so bot_media_interceptor absorbs the message cleanly
+        from app.bot.main import pending_bot_uploads, current_process_slot
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        me = await user_client.get_me()
+        uid = me.id
+        _slot = current_process_slot()
+        pending_bot_uploads.setdefault(uid, []).append(
+            (file_name, fut, _slot.sid if _slot else None)
+        )
 
-        # SendMedia with FloodWait handling
-        for _attempt in range(1, 4):
-            try:
-                updates = await upload_client.invoke(
-                    SendMedia(
-                        peer=await upload_client.resolve_peer(upload_peer),
-                        media=media,
-                        message=caption_text,
-                        entities=caption_entities,
-                        random_id=random.randint(0, 2 ** 63 - 1),
-                    )
-                )
-                break
-            except FloodWait as fw:
-                wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-                print(f"[Torrent] SendMedia FloodWait {wait}s (attempt {_attempt}/3)")
-                await asyncio.sleep(wait + 1)
-        else:
-            print(f"[Torrent] SendMedia failed after 3 FloodWait retries for {file_name}")
-            return None
-
-        msg_id = _extract_msg_id(updates)
-        
-        if is_sent_to_bot:
-            try:
-                bot_msg = await asyncio.wait_for(fut, timeout=120)
-                backup_msg_id = None
-                try:
-                    fw_msg = await bot.forward_messages(
-                        chat_id=BACKUP_GROUP_ID,
-                        from_chat_id=bot_msg.chat.id,
-                        message_ids=bot_msg.id
-                    )
-                    if fw_msg:
-                        backup_msg_id = fw_msg.id
-                except Exception as e:
-                    print(f"[Torrent] Failed to forward bot message {bot_msg.id}: {e}")
-                
-                if backup_msg_id:
-                    return backup_msg_id, True
-                else:
-                    print("[Torrent] Failed to forward message to backup group")
-                    return None, True
-            except asyncio.TimeoutError:
-                print("[Torrent] Timeout waiting for bot to receive the message")
-                if uid in pending_bot_uploads:
-                    pending_bot_uploads[uid] = [p for p in pending_bot_uploads[uid] if p[1] != fut]
-                return None, True
-
-        if msg_id:
-            return msg_id, False
-
-        # Fallback — scan recent messages
-        print(f"[Torrent] WARNING: Could not extract msg_id for {file_name}")
         try:
-            from app.bot.main import backup_group_actual_id
-            actual_group_id = backup_group_actual_id
-            recent = await bot.get_messages(actual_group_id, list(range(-1, -4, -1)))
-            if not isinstance(recent, list):
-                recent = [recent]
-            for msg in recent:
-                if msg and not getattr(msg, "empty", False):
-                    fname = getattr(msg.document or msg.video, "file_name", None)
-                    if fname == file_name:
-                        return msg.id, False
-        except Exception as fb_err:
-            print(f"[Torrent] Fallback search failed: {fb_err}")
+            caption_text = ""
+            caption_entities = None
+            if caption:
+                caption_text, caption_entities = await parse_caption(upload_client, caption)
 
-        return None, False
+            updates = None
+            for _attempt in range(1, 4):
+                try:
+                    updates = await upload_client.invoke(
+                        SendMedia(
+                            peer=await upload_client.resolve_peer(bot.me.username),
+                            media=media,
+                            message=caption_text,
+                            entities=caption_entities,
+                            random_id=random.randint(0, 2 ** 63 - 1),
+                        )
+                    )
+                    break
+                except FloodWait as fw:
+                    wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
+                    print(f"[Torrent] SendMedia FloodWait {wait}s (attempt {_attempt}/3)")
+                    await asyncio.sleep(wait + 1)
+            else:
+                print(f"[Torrent] SendMedia failed after 3 FloodWait retries for {file_name}")
+                return None
+
+            sent_id = _extract_msg_id(updates)
+            try:
+                bot_msg = await asyncio.wait_for(fut, timeout=30)
+                return getattr(bot_msg, "id", None) or sent_id or 1
+            except asyncio.TimeoutError:
+                return sent_id or 1
+        finally:
+            if uid in pending_bot_uploads:
+                pending_bot_uploads[uid] = [
+                    p for p in pending_bot_uploads[uid] if p[1] is not fut
+                ]
+                if not pending_bot_uploads[uid]:
+                    pending_bot_uploads.pop(uid, None)
     except SessionInvalidError as e:
-        # The user_client's session is dead (revoked/deactivated/etc).
-        # Invalidate the cached client + DB session and re-raise so the
-        # outer handler can tell the user to re-login. Do NOT retry here.
         print(f"[Torrent] Session invalid during upload ({file_name}): {e}")
         if user_client is not None:
             for uid, cached in manager.clients.items():
@@ -550,26 +438,25 @@ async def _upload_file_to_backup(
                     break
         raise
     except Exception as e:
-        print(f"[Torrent] _upload_file_to_backup error ({file_name}): {e}")
+        print(f"[Torrent] _upload_file_to_user error ({file_name}): {e}")
         import traceback
         traceback.print_exc()
-        return None, False
+        return None
 
 
 # ---------------------------------------------------------------------------
-# Upload a local file (with retries + logging), then delete it from disk
+# Upload a local file (with retries), then delete it from disk
 # ---------------------------------------------------------------------------
 
 async def _upload_local_file(
     bot: Client,
     user_client: Client,
-    backup_peer,
     message: Message,
     file_path: str,
     file_name: str,
     file_size: int,
     torrent_name: str,
-    uploaded: List[Tuple[int, str, str, int, bool]],
+    uploaded: List[Tuple[int, str, str, int]],
     status_msg: Message,
     file_index: int = 1,
     file_total: int = 1,
@@ -577,11 +464,9 @@ async def _upload_local_file(
     video_meta: Optional[Dict[str, int]] = None,
     caption: Optional[str] = None,
 ) -> bool:
-    """Upload one local file to the backup group with retries, log it, delete it.
-
-    Returns True if the file was uploaded successfully.
-    """
+    """Upload one local file directly to the user with retries, then delete it from disk."""
     file_kind = _classify(file_name)
+    user_id = message.from_user.id
 
     tracker = ProgressTracker(
         status_msg=status_msg,
@@ -592,16 +477,15 @@ async def _upload_local_file(
     )
     tracker.start()
 
-    bmid = None
-    is_sent_to_bot = False
+    sent_id = None
     streamer = None
     for attempt in range(1, MAX_RETRIES + 1):
         streamer = TorrentFileStreamer(
             file_path, file_name,
             on_read_chunk=tracker.add_downloaded,
         )
-        bmid, is_sent_to_bot = await _upload_file_to_backup(
-            bot, user_client, backup_peer, streamer,
+        sent_id = await _upload_file_to_user(
+            bot, user_client, user_id, streamer,
             file_name, file_size,
             tracker=tracker,
             thumb_raw=thumb_raw,
@@ -609,7 +493,7 @@ async def _upload_local_file(
             caption=caption,
         )
 
-        if bmid:
+        if sent_id:
             break
         print(f"[Torrent] Upload failed for {file_name} (attempt {attempt}/{MAX_RETRIES})")
         if attempt < MAX_RETRIES:
@@ -621,17 +505,8 @@ async def _upload_local_file(
 
     await tracker.stop()
 
-    if bmid:
-        uploaded.append((bmid, file_kind, file_name, file_size, is_sent_to_bot))
-        channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-        link = f"https://t.me/c/{channel_id_str}/{bmid}" if not is_sent_to_bot else None
-        try:
-            await log_forward(
-                message.from_user.username, bmid, file_size,
-                f"Torrent/{torrent_name}/{file_name}", link
-            )
-        except Exception as e:
-            print(f"[Torrent] Log forward error for {file_name}: {e}")
+    if sent_id:
+        uploaded.append((sent_id, file_kind, file_name, file_size))
     else:
         print(f"[Torrent] Skipping {file_name} — upload failed after {MAX_RETRIES} attempts.")
 
@@ -644,7 +519,7 @@ async def _upload_local_file(
     except OSError:
         pass
 
-    return bool(bmid)
+    return bool(sent_id)
 
 
 # ---------------------------------------------------------------------------
@@ -654,32 +529,23 @@ async def _upload_local_file(
 async def _split_and_upload_video(
     bot: Client,
     user_client: Client,
-    backup_peer,
     message: Message,
     video_path: str,
     file_name: str,
     file_size: int,
     torrent_name: str,
-    uploaded: List[Tuple[int, str, str, int, bool]],
+    uploaded: List[Tuple[int, str, str, int]],
     status_msg: Message,
     size_limit: int,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
     custom_thumb_raw: Optional[bytes] = None,
 ) -> None:
-    """Split a video larger than *size_limit* and upload every part.
-
-    Mirrors the Direct Link feature: target part size is 95% of the per-user
-    Telegram limit (2 GB regular / 4 GB Premium), parts are cut with ffmpeg
-    (stream copy first, re-encode fallback), and each part is uploaded with
-    its own thumbnail + metadata and logged individually.
-    """
+    """Split a video larger than *size_limit* and upload every part directly to the user."""
     from app.bot.main import is_cancelled
 
     user_id = message.from_user.id
 
-    # Thumbnail + metadata for the source video (Part 1 reuses this thumbnail).
-    # A user-supplied image (single-video torrents only) replaces the snapshot.
     video_meta = await _get_video_metadata(video_path)
     total_duration = video_meta.get("duration", 0)
     base_thumb = custom_thumb_raw or await _generate_video_thumb(video_path, total_duration)
@@ -717,7 +583,6 @@ async def _split_and_upload_video(
 
             part_size = os.path.getsize(part_path)
 
-            # Part 1 reuses the source thumbnail; later parts get a fresh one
             if part_num == 1 and base_thumb:
                 part_thumb = base_thumb
             else:
@@ -727,7 +592,7 @@ async def _split_and_upload_video(
             part_caption = generate_video_caption(part_filename, exclude_words) if enable_caption else None
 
             ok_up = await _upload_local_file(
-                bot, user_client, backup_peer, message,
+                bot, user_client, message,
                 part_path, part_filename, part_size,
                 torrent_name, uploaded, status_msg,
                 file_index=part_num, file_total=num_parts,
@@ -756,7 +621,6 @@ async def _split_and_upload_video(
             shutil.rmtree(split_dir, ignore_errors=True)
         except Exception as e:
             print(f"[Torrent] Failed to clean split dir {split_dir}: {e}")
-        # Remove the source video
         try:
             os.remove(video_path)
         except OSError:
@@ -764,206 +628,25 @@ async def _split_and_upload_video(
 
 
 # ---------------------------------------------------------------------------
-# Safe send with FloodWait handling
-# ---------------------------------------------------------------------------
-
-async def _safe_send(coro_factory, retries: int = 3):
-    for attempt in range(1, retries + 1):
-        try:
-            return await coro_factory()
-        except FloodWait as fw:
-            wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-            print(f"[Torrent] FloodWait {wait}s (attempt {attempt}/{retries})")
-            await asyncio.sleep(wait + 1)
-        except Exception as e:
-            print(f"[Torrent] _safe_send error (attempt {attempt}/{retries}): {e}")
-            if attempt < retries:
-                await asyncio.sleep(2)
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Album sending (same logic as MediaFire)
-# ---------------------------------------------------------------------------
-
-async def _send_album_to_user(
-    bot: Client,
-    user_id: int,
-    items: List[Tuple[int, str, str, int, bool]],
-    delivered_mids: set,
-    enable_caption: bool = False,
-    exclude_words: Optional[str] = None,
-) -> None:
-    if not items:
-        return
-    from app.bot.main import backup_group_actual_id
-    CHUNK = 8
-
-    async def _send_single(mid: int, is_sent_to_bot: bool, name: str = "", kind: str = "") -> bool:
-        if is_sent_to_bot:
-            delivered_mids.add(mid)
-            return True
-        else:
-            actual_from_id = backup_group_actual_id
-            cap = generate_video_caption(name, exclude_words) if (enable_caption and kind == "video") else None
-            r = await _safe_send(
-                lambda _mid=mid, _cap=cap: bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=actual_from_id,
-                    message_id=_mid,
-                    caption=_cap,
-                    parse_mode=ParseMode.HTML if _cap else None,
-                )
-            )
-            if r:
-                delivered_mids.add(mid)
-                return True
-            return False
-
-    for i in range(0, len(items), CHUNK):
-        chunk = items[i : i + CHUNK]
-        chunk_mids = [mid for mid, *_ in chunk]
-        
-        # Cannot group nicely if mixed between backup and user chat, so we filter
-        # For simplicity, if any in chunk is_sent_to_bot, send individually
-        if any(is_bot for _, _, _, _, is_bot in chunk):
-            for mid, kind, name, size, is_sent_to_bot in chunk:
-                await _send_single(mid, is_sent_to_bot, name, kind)
-                await asyncio.sleep(0.5)
-            continue
-
-        backup_msgs = await _safe_send(
-            lambda _ids=chunk_mids: bot.get_messages(BACKUP_GROUP_ID, _ids)
-        )
-        if backup_msgs is None:
-            for mid, kind, name, size, is_sent_to_bot in chunk:
-                await _send_single(mid, is_sent_to_bot, name, kind)
-                await asyncio.sleep(0.5)
-            continue
-
-        if not isinstance(backup_msgs, list):
-            backup_msgs = [backup_msgs]
-
-        msg_map = {m.id: m for m in backup_msgs if m and not getattr(m, "empty", False)}
-        media_list = []
-        valid_mids = []
-        for mid, kind, name, size, is_sent_to_bot in chunk:
-            msg = msg_map.get(mid)
-            if not msg:
-                continue
-            if msg.photo:
-                media_list.append(InputMediaPhoto(msg.photo.file_id))
-                valid_mids.append(msg.id)
-            elif msg.video:
-                cap = generate_video_caption(name, exclude_words) if enable_caption else None
-                media_list.append(InputMediaVideo(msg.video.file_id, caption=cap, parse_mode=ParseMode.HTML if cap else None))
-                valid_mids.append(msg.id)
-            elif msg.document:
-                media_list.append(InputMediaDocument(msg.document.file_id))
-                valid_mids.append(msg.id)
-
-        if not media_list:
-            for mid, kind, name, size, is_sent_to_bot in chunk:
-                await _send_single(mid, is_sent_to_bot, name, kind)
-                await asyncio.sleep(0.5)
-            continue
-
-        if len(media_list) == 1:
-            single_item = next((item for item in chunk if item[0] == valid_mids[0]), None)
-            s_name = single_item[2] if single_item else ""
-            s_kind = single_item[1] if single_item else ""
-            s_is_bot = single_item[4] if single_item else False
-            await _send_single(valid_mids[0], s_is_bot, s_name, s_kind)
-        else:
-            r = await _safe_send(
-                lambda _ml=media_list: bot.send_media_group(user_id, _ml)
-            )
-            if r:
-                actual = len(r) if isinstance(r, list) else 0
-                if actual == len(media_list):
-                    delivered_mids.update(valid_mids)
-                else:
-                    for vm in valid_mids[:actual]:
-                        delivered_mids.add(vm)
-            else:
-                for mid, kind, name, size, is_sent_to_bot in chunk:
-                    if mid in valid_mids:
-                        await _send_single(mid, is_sent_to_bot, name, kind)
-                        await asyncio.sleep(0.5)
-
-        await asyncio.sleep(1.5)
-
-
-# ---------------------------------------------------------------------------
-# Deliver uploaded files to user
+# Finalize delivery status (files are already delivered directly via Option 2)
 # ---------------------------------------------------------------------------
 
 async def _deliver_to_user(
     bot: Client,
     user_id: int,
-    uploaded: List[Tuple[int, str, str, int, bool]],
+    uploaded: List[Tuple[int, str, str, int]],
     status_msg: Message,
     enable_caption: bool = False,
     exclude_words: Optional[str] = None,
 ) -> None:
-    await safe_edit(status_msg, "⬆️ Menghantar ke anda…")
-
-    delivered_mids: set = set()
-
-    photos = [(mid, k, n, s, is_bot) for mid, k, n, s, is_bot in uploaded if k == "photo"]
-    videos = [(mid, k, n, s, is_bot) for mid, k, n, s, is_bot in uploaded if k == "video"]
-    others = [(mid, k, n, s, is_bot) for mid, k, n, s, is_bot in uploaded if k not in ("photo", "video")]
-
-    await _send_album_to_user(bot, user_id, photos, delivered_mids, enable_caption=False)
-    await _send_album_to_user(bot, user_id, videos, delivered_mids, enable_caption=enable_caption, exclude_words=exclude_words)
-
-    async def _send_single_item(mid: int, is_sent_to_bot: bool, name: str = "", kind: str = "") -> bool:
-        if is_sent_to_bot:
-            delivered_mids.add(mid)
-            return True
-        else:
-            cap = generate_video_caption(name, exclude_words) if (enable_caption and kind == "video") else None
-            r = await _safe_send(
-                lambda _mid=mid, _cap=cap: bot.copy_message(
-                    chat_id=user_id,
-                    from_chat_id=BACKUP_GROUP_ID,
-                    message_id=_mid,
-                    caption=_cap,
-                    parse_mode=ParseMode.HTML if _cap else None,
-                )
-            )
-            if r:
-                delivered_mids.add(mid)
-                return True
-            return False
-
-    for mid, k, n, s, is_bot in others:
-        await _send_single_item(mid, is_bot, n, k)
-        await asyncio.sleep(0.5)
-
-    # Safety net
-    item_map = {item[0]: item for item in uploaded}
-    all_mids_map = {mid: is_bot for mid, k, n, s, is_bot in uploaded}
-    missing = set(all_mids_map.keys()) - delivered_mids
-    if missing:
-        print(f"[Torrent] Safety net: {len(missing)} file(s) resending")
-        await asyncio.sleep(2)
-        for mid in missing:
-            item = item_map.get(mid)
-            name = item[2] if item else ""
-            kind = item[1] if item else ""
-            await _send_single_item(mid, all_mids_map[mid], name, kind)
-            await asyncio.sleep(1)
-
-    sent_count = len(delivered_mids)
-    total_to_send = len(uploaded)
-    if sent_count < total_to_send:
-        await safe_edit(status_msg, f"⚠️ Selesai! {sent_count}/{total_to_send} fail berjaya dihantar.")
-    else:
+    """Finalize status after Option 2 uploads (already visible in user's chat with the bot)."""
+    if uploaded:
         try:
             await status_msg.delete()
         except Exception:
             pass
+    else:
+        await safe_edit(status_msg, "❌ Semua fail gagal dimuat naik.")
 
 
 # ---------------------------------------------------------------------------
@@ -1055,21 +738,6 @@ async def torrent_link_handler(bot: Client, message: Message) -> None:
             await message.reply_text("❌ Belum login. Sila /start untuk login.")
             return
 
-        user_profile = await get_user_profile(user_id)
-        if not user_profile:
-            from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-            from app.bot.states import user_profile_states, ProfileStep
-            await message.reply_text(
-                "⚠️ **Profile belum lengkap!**\n\nSila set profile anda terlebih dahulu.\n\n"
-                "👇 **Pilih jantina anda:**",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-                    InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-                ]]),
-            )
-            user_profile_states[user_id] = {"step": ProfileStep.ASK_GENDER, "data": {}}
-            return
-
         user_client = await manager.get_client(user_id)
         if not user_client:
             await message.reply_text("❌ Sesi tidak sah. Sila login semula.")
@@ -1157,21 +825,6 @@ async def torrent_file_handler(bot: Client, message: Message) -> None:
     user_session = await get_user_session(user_id)
     if not user_session:
         await message.reply_text("❌ Belum login. Sila /start untuk login.")
-        return
-
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from app.bot.states import user_profile_states, ProfileStep
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\nSila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("👨 Lelaki", callback_data="profile_gender_lelaki"),
-                InlineKeyboardButton("👩 Perempuan", callback_data="profile_gender_perempuan"),
-            ]]),
-        )
-        user_profile_states[user_id] = {"step": ProfileStep.ASK_GENDER, "data": {}}
         return
 
     user_client = await manager.get_client(user_id)
@@ -1314,7 +967,7 @@ async def process_torrent_download(
     except asyncio.CancelledError:
         print(f"[Torrent] Handler cancelled for user {user_id}")
     except SessionInvalidError as e:
-        # Session already invalidated inside _upload_file_to_backup.
+        # Session already invalidated inside _upload_file_to_user.
         print(f"[Torrent] Session invalid for user {user_id}: {e}")
         try:
             await safe_edit(status_msg, "❌ Sesi anda telah tamat. Sila /start dan login semula.")
@@ -1381,9 +1034,7 @@ async def _process_torrent(
 
     ``status_markup`` is the job's keyboard (its 🚫 Batal button).
     """
-    from app.bot.main import (
-        get_backup_group_peer, is_cancelled,
-    )
+    from app.bot.main import is_cancelled
     from app.torrent import get_aria2_client
 
     if job_download is None:
@@ -1671,14 +1322,8 @@ async def _process_torrent(
         )
         return
 
-    # 7. Get backup peer
-    backup_peer = await get_backup_group_peer(bot)
-    if not backup_peer:
-        await safe_edit(status_msg, "❌ Backup group tidak dijumpai.")
-        return
-
-    # 8. Upload each file
-    uploaded: List[Tuple[int, str, str, int, bool]] = []
+    # 7. Upload each file directly to the user
+    uploaded: List[Tuple[int, str, str, int]] = []
 
     total_files = len(valid_files)
     media_label = "video" if skip_non_videos else "fail"
@@ -1711,7 +1356,7 @@ async def _process_torrent(
                 caption = generate_video_caption(file_name, exclude_words)
 
         await _upload_local_file(
-            bot, user_client, backup_peer, message,
+            bot, user_client, message,
             file_path, file_name, file_size,
             torrent_name, uploaded, status_msg,
             file_index=idx, file_total=total_files,
@@ -1741,7 +1386,7 @@ async def _process_torrent(
             return
 
         await _split_and_upload_video(
-            bot, user_client, backup_peer, message,
+            bot, user_client, message,
             finfo["path"], finfo["name"], finfo["size"],
             torrent_name, uploaded, status_msg, size_limit,
             enable_caption=enable_caption,

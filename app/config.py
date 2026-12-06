@@ -8,12 +8,12 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
-# Database
-MONGO_URI = os.getenv("MONGO_URI", "")
-
 # Configuration
-BACKUP_GROUP_ID = int(os.getenv("BACKUP_GROUP_ID", "0")) # The private group for storage
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+USER_SESSIONS_FILE = os.getenv(
+    "USER_SESSIONS_FILE",
+    os.path.join(os.path.dirname(os.path.dirname(__file__)), "sessions", "user_sessions.json"),
+)
 
 # TeraBox
 TERABOX_NDUS = os.getenv("TERABOX_NDUS", "")

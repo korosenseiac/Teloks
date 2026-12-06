@@ -112,8 +112,6 @@ if [ ! -f "$BOT_DIR/.env" ]; then
 API_ID=your_api_id_here
 API_HASH=your_api_hash_here
 BOT_TOKEN=your_bot_token_here
-MONGO_URI=mongodb+srv://username:password@cluster.xxxxx.mongodb.net/telegram_forwarder?retryWrites=true&w=majority
-BACKUP_GROUP_ID=-1001234567890
 OWNER_ID=your_telegram_id_here
 TORRENT_LISTEN_PORT=51413
 EOF
@@ -277,6 +275,7 @@ case "$1" in
         sudo -u botuser git reset --hard origin/main 2>/dev/null || sudo -u botuser git reset --hard origin/master
         sudo cp $BACKUP_DIR/.env $BOT_DIR/.env 2>/dev/null || true
         sudo cp $BACKUP_DIR/*.session $BOT_DIR/ 2>/dev/null || true
+        sudo cp -r $BACKUP_DIR/sessions $BOT_DIR/ 2>/dev/null || true
         sudo chown -R botuser:botuser $BOT_DIR
         echo "Code updated."
         echo ""

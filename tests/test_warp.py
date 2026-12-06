@@ -221,7 +221,6 @@ class TestWarpStateAndLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_enable_fails_when_not_installed_and_ports_down(self):
         with patch.object(warp_manager, "get_warp_config", return_value=self.cfg), \
-             patch.object(warp_manager, "_has_mongo_uri", return_value=False), \
              patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=False)), \
              patch.object(warp_manager, "find_wireproxy_binary", return_value=None), \
              patch.object(warp_manager, "find_wireproxy_config", return_value=None):
@@ -231,21 +230,7 @@ class TestWarpStateAndLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_proxy_enabled(self.cfg))
 
     async def test_enable_disable_persistence_and_consumer_helpers(self):
-        db_store = {}
-
-        async def fake_save(enabled: bool, meta=None):
-            db_store["doc"] = {"enabled": enabled, **(meta or {})}
-
-        async def fake_get():
-            return db_store.get("doc")
-
-        fake_db = types.ModuleType("app.database.db")
-        fake_db.save_warp_proxy_state = fake_save
-        fake_db.get_warp_proxy_state = fake_get
-
         with patch.object(warp_manager, "get_warp_config", return_value=self.cfg), \
-             patch.object(warp_manager, "_has_mongo_uri", return_value=True), \
-             patch.dict(sys.modules, {"app.database.db": fake_db}), \
              patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=True)):
 
             res_on = await enable_proxy(cfg=self.cfg)
@@ -265,24 +250,14 @@ class TestWarpStateAndLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(conn._rdns)
             await conn.close()
 
-            # Verify persisted to both DB and local state.json
-            self.assertTrue(db_store["doc"]["enabled"])
+            # Verify persisted to local state.json
             with open(self.cfg.state_file, "r", encoding="utf-8") as fh:
                 self.assertTrue(json.load(fh)["enabled"])
 
-            # Simulate bot restart: reset memory, load from DB
+            # Simulate bot restart: reset memory, load from local state.json
             reset_runtime_state()
             loaded = await load_proxy_state(self.cfg)
             self.assertTrue(loaded)
-
-            # Simulate DB outage: falls back to local state.json
-            reset_runtime_state()
-            fake_db_err = types.ModuleType("app.database.db")
-            fake_db_err.get_warp_proxy_state = AsyncMock(side_effect=RuntimeError("db down"))
-            fake_db_err.save_warp_proxy_state = fake_save
-            with patch.dict(sys.modules, {"app.database.db": fake_db_err}):
-                loaded_fallback = await load_proxy_state(self.cfg)
-                self.assertTrue(loaded_fallback)
 
             # Disable persists OFF and consumer helpers return None
             res_off = await disable_proxy(cfg=self.cfg)
@@ -294,11 +269,11 @@ class TestWarpStateAndLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(get_active_http_url())
             self.assertIsNone(get_active_proxy_config())
             self.assertIsNone(create_aiohttp_connector())
-            self.assertFalse(db_store["doc"]["enabled"])
+            with open(self.cfg.state_file, "r", encoding="utf-8") as fh:
+                self.assertFalse(json.load(fh)["enabled"])
 
     async def test_ensure_proxy_ready_off_on_and_unreachable(self):
-        with patch.object(warp_manager, "get_warp_config", return_value=self.cfg), \
-             patch.object(warp_manager, "_has_mongo_uri", return_value=False):
+        with patch.object(warp_manager, "get_warp_config", return_value=self.cfg):
             # OFF -> returns None
             self.assertIsNone(await ensure_proxy_ready(feature="Direct", cfg=self.cfg))
 
@@ -321,8 +296,7 @@ class TestWarpStateAndLifecycle(unittest.IsolatedAsyncioTestCase):
         other_tmp = tempfile.TemporaryDirectory()
         try:
             other_cfg = _make_cfg(other_tmp.name)
-            with patch.object(warp_manager, "_has_mongo_uri", return_value=False), \
-                 patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=True)):
+            with patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=True)):
                 await enable_proxy(cfg=self.cfg)
                 self.assertTrue(await is_proxy_enabled_async(self.cfg))
                 # other_cfg has no state.json -> must evaluate to False, not leak self.cfg's True
@@ -405,7 +379,6 @@ class TestWarpInstaller(unittest.IsolatedAsyncioTestCase):
 
     async def test_install_warp_non_linux_graceful(self):
         with patch.object(warp_installer.sys, "platform", "win32"), \
-             patch.object(warp_manager, "_has_mongo_uri", return_value=False), \
              patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=False)):
             res = await install_warp(cfg=self.cfg)
             self.assertFalse(res.ok)
@@ -493,7 +466,6 @@ class TestWarpInstaller(unittest.IsolatedAsyncioTestCase):
              patch.object(warp_installer, "wait_for_ports", new=AsyncMock(return_value=(True, True))), \
              patch.object(warp_installer, "check_cloudflare_trace", side_effect=fake_trace), \
              patch.object(warp_installer.asyncio, "sleep", new=AsyncMock()), \
-             patch.object(warp_manager, "_has_mongo_uri", return_value=False), \
              patch.object(warp_manager, "check_tcp_port", new=AsyncMock(return_value=True)):
             res = await install_warp(on_progress=on_prog, cfg=self.cfg)
             self.assertTrue(res.ok, msg=res.message)

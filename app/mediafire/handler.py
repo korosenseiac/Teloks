@@ -29,29 +29,18 @@ from pyrogram import Client
 from pyrogram.errors import FloodWait
 
 from app.utils.message import safe_edit, clear_reply_markup
-from pyrogram.raw.functions.messages import SendMedia
-from pyrogram.raw.functions.upload import SaveFilePart
-from pyrogram.raw.types import (
-    DocumentAttributeFilename,
-    DocumentAttributeVideo,
-    InputMediaUploadedDocument,
-    InputMediaUploadedPhoto,
-    InputFile,
-    UpdateNewChannelMessage,
-    UpdateNewMessage,
-    UpdateShort,
-    UpdateShortSentMessage,
-)
-from pyrogram.types import (
-    Message,
-    InputMediaPhoto,
-    InputMediaVideo,
-    InputMediaDocument,
-)
+from pyrogram.types import Message
 
-from app.config import BACKUP_GROUP_ID
-from app.database.db import log_forward, get_user_session, get_user_profile
+from app.bot.session_store import get_user_session
 from app.utils.streamer import upload_stream
+from app.utils.telegram_media import (
+    StagedMedia,
+    build_uploaded_media,
+    send_media_direct,
+    send_staged_album,
+    stage_uploaded_media,
+    upload_thumb_bytes,
+)
 from app.utils.media import (
     PHOTO_EXTS, VIDEO_EXTS, MAX_FILE_SIZE, MAX_FILE_SIZE_PREMIUM,
     ext as _ext, classify as _classify, mime as _mime,
@@ -178,348 +167,166 @@ async def _get_video_metadata(video_path: str) -> Dict[str, int]:
     return meta
 
 
-async def _upload_thumb_to_telegram(
-    bot: Client, thumb_raw: bytes
-) -> Optional[InputFile]:
-    """Upload thumbnail bytes via SaveFilePart and return an InputFile."""
-    try:
-        thumb_file_id = random.randint(0, 2 ** 63 - 1)
-        await bot.invoke(
-            SaveFilePart(
-                file_id=thumb_file_id,
-                file_part=0,
-                bytes=thumb_raw,
-            )
-        )
-        return InputFile(
-            id=thumb_file_id,
-            parts=1,
-            name="thumb.jpg",
-            md5_checksum="",
-        )
-    except Exception as e:
-        print(f"[MediaFire] _upload_thumb_to_telegram error: {e}")
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Upload a single file to the backup group via raw Telegram API
+# Upload a single file directly to the user or stage it for an album
 # ---------------------------------------------------------------------------
 
-async def _upload_file_to_backup(
+async def _upload_file_to_user(
     bot: Client,
-    backup_peer,
+    user_id: int,
     streamer,
     file_name: str,
     file_size: int,
+    *,
+    stage_only: bool = False,
     tracker: Optional[ProgressTracker] = None,
     thumb_raw: Optional[bytes] = None,
     video_meta: Optional[Dict[str, int]] = None,
-) -> Optional[int]:
-    """
-    Upload *streamer* to the backup Telegram group using the **bot session**.
-    Returns message_id or None on failure.
+) -> Optional[StagedMedia]:
+    """Upload *streamer* to Telegram using the bot session.
 
-    For videos, *thumb_raw* (JPEG bytes) and *video_meta* (duration/w/h)
-    are used to set the thumbnail and video attributes.
+    When ``stage_only=True``, stages via ``messages.UploadMedia`` (no message sent yet)
+    so files can be delivered as albums. Otherwise sends directly to *user_id*.
     """
     try:
         on_ul = tracker.add_uploaded if tracker else None
-
         input_file = await upload_stream(bot, streamer, file_name, on_upload_chunk=on_ul)
 
         kind = _classify(file_name)
         mime_type = _mime(file_name)
 
-        if kind == "photo":
-            media = InputMediaUploadedPhoto(file=input_file)
-        elif kind == "video":
-            vm = video_meta or {}
-            duration = vm.get("duration", 0)
-            width = vm.get("width", 0)
-            height = vm.get("height", 0)
+        thumb_input_file = None
+        if kind == "video" and thumb_raw:
+            thumb_input_file = await upload_thumb_bytes(bot, thumb_raw, log_prefix="[MediaFire]")
+            if thumb_input_file:
+                print(f"[MediaFire] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
 
-            # Upload thumbnail if available
-            thumb_input_file = None
-            if thumb_raw:
-                thumb_input_file = await _upload_thumb_to_telegram(bot, thumb_raw)
-                if thumb_input_file:
-                    print(f"[MediaFire] Thumbnail uploaded for {file_name} ({len(thumb_raw)} bytes)")
-
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[
-                    DocumentAttributeVideo(
-                        duration=duration, w=width, h=height,
-                        supports_streaming=True,
-                    ),
-                    DocumentAttributeFilename(file_name=file_name),
-                ],
-                thumb=thumb_input_file,
-            )
-        else:
-            media = InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=[DocumentAttributeFilename(file_name=file_name)],
-            )
-
-        # SendMedia with FloodWait handling — send directly to backup group via bot
-        for _send_attempt in range(1, 4):
-            try:
-                updates = await bot.invoke(
-                    SendMedia(
-                        peer=backup_peer,
-                        media=media,
-                        message="",
-                        random_id=random.randint(0, 2 ** 63 - 1),
-                    )
-                )
-                break
-            except FloodWait as fw:
-                wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-                print(f"[MediaFire] SendMedia FloodWait {wait}s (attempt {_send_attempt}/3)")
-                await asyncio.sleep(wait + 1)
-        else:
-            print(f"[MediaFire] SendMedia failed after 3 FloodWait retries for {file_name}")
-            return None
-
-        # Extract message_id from various Telegram response types
-        msg_id = _extract_msg_id(updates)
-
-        if msg_id:
-            return msg_id
-
-        # Fallback — scan recent messages in the backup group
-        print(
-            f"[MediaFire] WARNING: Could not extract msg_id from SendMedia "
-            f"response type={type(updates).__name__} for {file_name}"
+        media = build_uploaded_media(
+            input_file,
+            file_name,
+            kind,
+            mime_type,
+            thumb_input_file=thumb_input_file,
+            video_meta=video_meta,
         )
-        try:
-            recent = await bot.get_messages(
-                BACKUP_GROUP_ID, list(range(-1, -4, -1))
-            )
-            if not isinstance(recent, list):
-                recent = [recent]
-            for msg in recent:
-                if msg and not getattr(msg, "empty", False):
-                    fname = getattr(msg.document or msg.video, "file_name", None)
-                    if fname == file_name:
-                        return msg.id
-        except Exception as fb_err:
-            print(f"[MediaFire] Fallback search failed: {fb_err}")
 
-        return None
+        if stage_only:
+            staged_raw = await stage_uploaded_media(bot, user_id, media, log_prefix="[MediaFire]")
+            if staged_raw is None:
+                return None
+            return StagedMedia(raw_media=staged_raw, kind=kind, name=file_name, size=file_size)
+
+        msg_id = await send_media_direct(bot, user_id, media, log_prefix="[MediaFire]")
+        if not msg_id:
+            return None
+        return StagedMedia(raw_media=None, kind=kind, name=file_name, size=file_size, item_id=msg_id)
     except WarpProxyError:
         raise
     except Exception as e:
-        print(f"[MediaFire] _upload_file_to_backup error ({file_name}): {e}")
+        print(f"[MediaFire] _upload_file_to_user error ({file_name}): {e}")
         import traceback
         traceback.print_exc()
         return None
 
 
-def _extract_msg_id(updates) -> Optional[int]:
-    """Dig out the message_id from Telegram's polymorphic Updates response."""
-    if isinstance(updates, UpdateShortSentMessage):
-        return updates.id
-    if isinstance(updates, UpdateShort):
-        upd = updates.update
-        if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-            return upd.message.id
-    if hasattr(updates, "updates"):
-        for upd in updates.updates:
-            if isinstance(upd, (UpdateNewMessage, UpdateNewChannelMessage)):
-                return upd.message.id
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Reliable send helpers (FloodWait-aware)
-# ---------------------------------------------------------------------------
-
-
-async def _safe_send(coro_factory, retries: int = 3):
-    """Call *coro_factory()* up to *retries* times, handling FloodWait."""
-    for attempt in range(1, retries + 1):
-        try:
-            return await coro_factory()
-        except FloodWait as fw:
-            wait = fw.value if hasattr(fw, "value") else getattr(fw, "x", 10)
-            print(f"[MediaFire] FloodWait {wait}s (attempt {attempt}/{retries})")
-            await asyncio.sleep(wait + 1)
-        except Exception as e:
-            print(f"[MediaFire] _safe_send error (attempt {attempt}/{retries}): {e}")
-            if attempt < retries:
-                await asyncio.sleep(2)
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Album sending (photos first, then videos) — mirrors TeraBox logic
+# Album sending (photos first, then videos)
 # ---------------------------------------------------------------------------
 
 
 async def _send_album_to_user(
     bot: Client,
     user_id: int,
-    items: List[Tuple[int, str, str, int]],
-    delivered_mids: set,
+    items: List[StagedMedia],
+    delivered_ids: set,
 ) -> None:
-    """
-    Send *items* ``(backup_msg_id, kind, name, size)`` to the user as
-    media-group albums (max 8 per album).  Tracks delivered message IDs
-    in *delivered_mids*.
-    """
+    """Send staged *items* to the user as media-group albums (max 8 per album)."""
     if not items:
         return
 
     CHUNK = 8
 
-    async def _send_single(mid: int) -> bool:
-        r = await _safe_send(
-            lambda _mid=mid: bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=BACKUP_GROUP_ID,
-                message_id=_mid,
-            )
-        )
+    async def _send_single(item: StagedMedia) -> bool:
+        r = await send_media_direct(bot, user_id, item.raw_media, log_prefix="[MediaFire]")
         if r:
-            delivered_mids.add(mid)
+            delivered_ids.add(item.item_id)
             return True
         return False
 
     for i in range(0, len(items), CHUNK):
         chunk = items[i : i + CHUNK]
-        chunk_mids = [mid for mid, *_ in chunk]
-
-        backup_msgs = await _safe_send(
-            lambda _ids=chunk_mids: bot.get_messages(BACKUP_GROUP_ID, _ids)
-        )
-        if backup_msgs is None:
-            for mid, kind, name, size in chunk:
-                await _send_single(mid)
-                await asyncio.sleep(0.5)
-            continue
-
-        if not isinstance(backup_msgs, list):
-            backup_msgs = [backup_msgs]
-
-        media_list = []
-        valid_mids = []
-        for msg in backup_msgs:
-            if not msg or getattr(msg, "empty", False):
-                continue
-            if msg.photo:
-                media_list.append(InputMediaPhoto(msg.photo.file_id))
-                valid_mids.append(msg.id)
-            elif msg.video:
-                media_list.append(InputMediaVideo(msg.video.file_id))
-                valid_mids.append(msg.id)
-            elif msg.document:
-                media_list.append(InputMediaDocument(msg.document.file_id))
-                valid_mids.append(msg.id)
-
-        if not media_list:
-            for mid, kind, name, size in chunk:
-                await _send_single(mid)
-                await asyncio.sleep(0.5)
-            continue
-
-        if len(media_list) == 1:
-            await _send_single(valid_mids[0])
+        if len(chunk) == 1:
+            await _send_single(chunk[0])
         else:
-            # Try sending as album (preserves grouping)
-            r = await _safe_send(
-                lambda _ml=media_list: bot.send_media_group(user_id, _ml)
-            )
-            if r:
-                actual = len(r) if isinstance(r, list) else 0
-                if actual == len(media_list):
-                    delivered_mids.update(valid_mids)
+            actual = await send_staged_album(bot, user_id, chunk, log_prefix="[MediaFire]")
+            if actual > 0:
+                if actual >= len(chunk):
+                    delivered_ids.update(it.item_id for it in chunk)
                 else:
-                    print(f"[MediaFire] Album partial: sent {actual}/{len(media_list)}")
-                    for vm in valid_mids[:actual]:
-                        delivered_mids.add(vm)
+                    print(f"[MediaFire] Album partial: sent {actual}/{len(chunk)}")
+                    for it in chunk[:actual]:
+                        delivered_ids.add(it.item_id)
             else:
                 print("[MediaFire] Album send failed, falling back to individual sends")
-                for mid in valid_mids:
-                    await _send_single(mid)
+                for it in chunk:
+                    await _send_single(it)
                     await asyncio.sleep(0.5)
 
         await asyncio.sleep(1.5)
 
 
 # ---------------------------------------------------------------------------
-# Send uploaded files to user grouped by type
+# Send staged files to user grouped by type
 # ---------------------------------------------------------------------------
 
 
 async def _deliver_to_user(
     bot: Client,
     user_id: int,
-    uploaded: List[Tuple[int, str, str, int]],
+    uploaded: List[StagedMedia],
     status_msg: Message,
 ) -> None:
-    """
-    Deliver all uploaded backup-group files to the user.
-    Photos are sent as album(s) first, then videos as album(s).
-    Includes a safety-net pass for any missed deliveries.
-    """
+    """Deliver all staged files to the user (photos album, then videos album, then others)."""
     await safe_edit(status_msg, "⬆️ Menghantar ke anda…")
 
-    delivered_mids: set = set()
+    delivered_ids: set = set()
 
-    async def _send_single(mid: int) -> bool:
-        r = await _safe_send(
-            lambda _mid=mid: bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=BACKUP_GROUP_ID,
-                message_id=_mid,
-            )
-        )
+    async def _send_single(item: StagedMedia) -> bool:
+        r = await send_media_direct(bot, user_id, item.raw_media, log_prefix="[MediaFire]")
         if r:
-            delivered_mids.add(mid)
+            delivered_ids.add(item.item_id)
             return True
         return False
 
-    photos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "photo"]
-    videos = [(mid, k, n, s) for mid, k, n, s in uploaded if k == "video"]
-    others = [(mid, k, n, s) for mid, k, n, s in uploaded
-              if k not in ("photo", "video")]
+    photos = [it for it in uploaded if it.kind == "photo"]
+    videos = [it for it in uploaded if it.kind == "video"]
+    others = [it for it in uploaded if it.kind not in ("photo", "video")]
 
-    # Send: photos album first
-    await _send_album_to_user(bot, user_id, photos, delivered_mids)
+    await _send_album_to_user(bot, user_id, photos, delivered_ids)
+    await _send_album_to_user(bot, user_id, videos, delivered_ids)
 
-    # Send: videos album next
-    await _send_album_to_user(bot, user_id, videos, delivered_mids)
-
-    # Send: anything else individually
-    for mid, k, n, s in others:
-        await _send_single(mid)
+    for item in others:
+        await _send_single(item)
         await asyncio.sleep(0.5)
 
-    # Safety net — resend anything not confirmed delivered
-    all_mids = {mid for mid, k, n, s in uploaded}
-    missing_mids = all_mids - delivered_mids
-
-    if missing_mids:
+    missing_items = [it for it in uploaded if it.item_id not in delivered_ids]
+    if missing_items:
         print(
-            f"[MediaFire] Safety net: {len(missing_mids)} file(s) not "
+            f"[MediaFire] Safety net: {len(missing_items)} file(s) not "
             "confirmed delivered, resending individually"
         )
         await asyncio.sleep(2)
-        for mid in missing_mids:
-            await _send_single(mid)
+        for item in missing_items:
+            await _send_single(item)
             await asyncio.sleep(1)
 
     total_to_send = len(uploaded)
-    sent_count = len(delivered_mids)
+    sent_count = len(delivered_ids)
 
     if sent_count < total_to_send:
         try:
-            await safe_edit(status_msg, 
+            await safe_edit(
+                status_msg,
                 f"⚠️ Selesai! {sent_count}/{total_to_send} fail berjaya dihantar."
             )
         except Exception:
@@ -578,7 +385,7 @@ def _append_bytes(path: str, data: bytes) -> None:
 async def mediafire_link_handler(bot: Client, message: Message) -> None:
     """Handler called when a user sends a MediaFire file link."""
     from app.bot.main import (
-        begin_process, get_backup_group_peer, has_free_slot, is_cancelled,
+        begin_process, has_free_slot, is_cancelled,
         process_cancel_keyboard, process_limit_message, release_process,
     )
 
@@ -592,31 +399,6 @@ async def mediafire_link_handler(bot: Client, message: Message) -> None:
     user_session = await get_user_session(user_id)
     if not user_session:
         await message.reply_text("❌ Belum login. Sila /start untuk login.")
-        return
-
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from app.bot.states import user_profile_states, ProfileStep
-
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\nSila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "👨 Lelaki", callback_data="profile_gender_lelaki"
-                        ),
-                        InlineKeyboardButton(
-                            "👩 Perempuan",
-                            callback_data="profile_gender_perempuan",
-                        ),
-                    ]
-                ]
-            ),
-        )
-        user_profile_states[user_id] = {"step": ProfileStep.ASK_GENDER, "data": {}}
         return
 
     # ---------------------------------------------------------------- Parse link
@@ -696,21 +478,15 @@ async def mediafire_link_handler(bot: Client, message: Message) -> None:
             await safe_edit(status_msg, msg)
             return
 
-        # 3. Resolve backup group peer
-        # Check for cancellation after resolve
+        # 3. Check for cancellation after resolve
         if is_cancelled(user_id):
             await safe_edit(status_msg, "🚫 **Proses dibatalkan!**\n\n💾 Folder sementara sedang dibersihkan...")
-            return
-
-        backup_peer = await get_backup_group_peer(bot)
-        if not backup_peer:
-            await safe_edit(status_msg, "❌ Backup group tidak dijumpai.")
             return
 
         # 4. Branch based on file type
         if is_archive(filename):
             await _handle_archive(
-                bot, mf_client, backup_peer,
+                bot, mf_client,
                 message, status_msg, user_id,
                 direct_url, filename, file_size,
                 skip_non_videos=skip_non_videos,
@@ -718,7 +494,7 @@ async def mediafire_link_handler(bot: Client, message: Message) -> None:
             )
         elif is_media(filename):
             await _handle_direct_media(
-                bot, mf_client, backup_peer,
+                bot, mf_client,
                 message, status_msg, user_id,
                 direct_url, filename, file_size,
             )
@@ -761,7 +537,6 @@ async def mediafire_link_handler(bot: Client, message: Message) -> None:
 async def _handle_direct_media(
     bot: Client,
     mf_client: MediaFireClient,
-    backup_peer,
     message: Message,
     status_msg: Message,
     user_id: int,
@@ -769,7 +544,7 @@ async def _handle_direct_media(
     filename: str,
     file_size: int,
 ) -> None:
-    """Stream a single media file from MediaFire → backup group → user."""
+    """Stream a single media file from MediaFire directly to the user."""
     from app.bot.main import is_cancelled
 
     # Check for cancellation before starting upload
@@ -798,33 +573,25 @@ async def _handle_direct_media(
         )
 
         try:
-            bmid = await _upload_file_to_backup(
-                bot, backup_peer, streamer, filename, file_size, tracker=tracker,
+            staged = await _upload_file_to_user(
+                bot, user_id, streamer, filename, file_size,
+                stage_only=False, tracker=tracker,
             )
         finally:
             await streamer.close()
 
         await tracker.stop()
 
-        if not bmid:
+        if not staged:
             await safe_edit(status_msg, "❌ Gagal memuat naik fail ke Telegram.")
             return
 
-        kind = _classify(filename)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
 
-        # Log the upload
-        channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-        link = f"https://t.me/c/{channel_id_str}/{bmid}"
-        await log_forward(
-            message.from_user.username, bmid, file_size,
-            f"MediaFire/{filename}", link
-        )
-
-        # Deliver to user
-        uploaded = [(bmid, kind, filename, file_size)]
-        await _deliver_to_user(bot, user_id, uploaded, status_msg)
-
-    except Exception as e:
+    except Exception:
         await tracker.stop()
         raise
 
@@ -837,7 +604,6 @@ async def _handle_direct_media(
 async def _handle_archive(
     bot: Client,
     mf_client: MediaFireClient,
-    backup_peer,
     message: Message,
     status_msg: Message,
     user_id: int,
@@ -915,8 +681,8 @@ async def _handle_archive(
             f"📤 Memuat naik {total_files} fail {media_label} ke Telegram…"
         )
 
-        # ----- Phase 3: Extract & upload (photos parallel, videos sequential) -----
-        uploaded: List[Tuple[int, str, str, int]] = []
+        # ----- Phase 3: Extract & stage (photos parallel, videos sequential) -----
+        uploaded: List[StagedMedia] = []
         MAX_RETRIES = 3
         idx = 0
 
@@ -1023,18 +789,19 @@ async def _handle_archive(
                         print(f"[MediaFire] Skipping oversized photo: {mf_entry['name']} ({_format_size(mf_entry['size'])})")
                         return None
 
-                    _bmid = None
+                    _staged = None
                     for _att in range(1, MAX_RETRIES + 1):
                         streamer = FileStreamer(
                             mf_entry["path"], mf_entry["name"],
                             on_download_chunk=_batch_add_dl,
                         )
-                        _bmid = await _upload_file_to_backup(
-                            bot, backup_peer, streamer,
+                        _staged = await _upload_file_to_user(
+                            bot, user_id, streamer,
                             mf_entry["name"], mf_entry["size"],
+                            stage_only=True,
                             tracker=_ul_proxy,
                         )
-                        if _bmid:
+                        if _staged:
                             break
                         print(f"[MediaFire] Photo upload failed for {mf_entry['name']} (attempt {_att}/{MAX_RETRIES})")
                         if _att < MAX_RETRIES:
@@ -1048,9 +815,7 @@ async def _handle_archive(
 
                     _batch_state["done"] += 1
                     await asyncio.sleep(0.3)
-                    if _bmid:
-                        return (_bmid, mf_entry["kind"], mf_entry["name"], mf_entry["size"])
-                    return None
+                    return _staged
 
             results = await asyncio.gather(
                 *[_upload_one_photo(mf_e) for mf_e in batch],
@@ -1063,13 +828,6 @@ async def _handle_archive(
                     continue
                 if r:
                     uploaded.append(r)
-                    _b, _k, _n, _s = r
-                    _cid = str(BACKUP_GROUP_ID).replace("-100", "")
-                    _lnk = f"https://t.me/c/{_cid}/{_b}"
-                    await log_forward(
-                        message.from_user.username, _b, _s,
-                        f"MediaFire/{filename}/{_n}", _lnk
-                    )
             gc.collect()
 
         async for mf in iter_extract_media(archive_path, extract_dir, skip_non_videos):
@@ -1112,20 +870,21 @@ async def _handle_archive(
                 )
                 tracker.start()
 
-                bmid = None
+                staged = None
                 for attempt in range(1, MAX_RETRIES + 1):
                     streamer = FileStreamer(
                         mf["path"], mf["name"],
                         on_download_chunk=tracker.add_downloaded,
                     )
-                    bmid = await _upload_file_to_backup(
-                        bot, backup_peer, streamer,
+                    staged = await _upload_file_to_user(
+                        bot, user_id, streamer,
                         mf["name"], mf["size"],
+                        stage_only=True,
                         tracker=tracker,
                         thumb_raw=thumb_raw,
                         video_meta=video_meta,
                     )
-                    if bmid:
+                    if staged:
                         break
                     print(f"[MediaFire] Upload failed for {mf['name']} (attempt {attempt}/{MAX_RETRIES})")
                     if attempt < MAX_RETRIES:
@@ -1137,14 +896,8 @@ async def _handle_archive(
 
                 await tracker.stop()
 
-                if bmid:
-                    uploaded.append((bmid, mf["kind"], mf["name"], mf["size"]))
-                    channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                    link = f"https://t.me/c/{channel_id_str}/{bmid}"
-                    await log_forward(
-                        message.from_user.username, bmid, mf["size"],
-                        f"MediaFire/{filename}/{mf['name']}", link
-                    )
+                if staged:
+                    uploaded.append(staged)
                 else:
                     print(f"[MediaFire] Skipping {mf['name']} \u2014 upload failed after {MAX_RETRIES} attempts.")
 

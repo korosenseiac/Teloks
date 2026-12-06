@@ -27,7 +27,6 @@ from pyrogram.types import Message
 
 import app.config as _cfg
 from app.config import (
-    BACKUP_GROUP_ID,
     HLS_BROWSER_ENABLED,
     HLS_BROWSER_TIMEOUT,
     HLS_ENABLED,
@@ -39,21 +38,15 @@ from app.config import (
     HLS_PROXY_FALLBACK_DIRECT,
 )
 from app.bot.session_manager import manager
-from app.database.db import (
-    get_user_session,
-    get_user_profile,
-    log_forward,
-)
+from app.bot.session_store import get_user_session
 from app.direct.handler import (
     EXCLUSIVE_DOMAINS,
     extract_direct_urls,
     _generate_video_thumb,
-    _get_backup_group_peer,
     _get_video_metadata,
     _resize_thumb_high_quality,
-    _send_to_user,
     _split_video_part,
-    _upload_file_to_backup,
+    _upload_media_for_user,
 )
 from app.hls.browser import browser_available, resolve_stream_with_browser
 from app.hls.client import AUTO_PROXY, HlsClient, default_headers, read_proxy_url
@@ -496,15 +489,6 @@ async def _ensure_user_ready(message: Message) -> Optional[int]:
     user_client = await manager.get_client(user_id)
     if not user_client:
         await message.reply_text("❌ Sesi tidak sah. Sila login semula.")
-        return None
-
-    user_profile = await get_user_profile(user_id)
-    if not user_profile:
-        await message.reply_text(
-            "⚠️ **Profile belum lengkap!**\n\n"
-            "Sila set profile anda terlebih dahulu.\n\n"
-            "👇 **Pilih jantina anda:**"
-        )
         return None
 
     return user_id
@@ -1219,12 +1203,6 @@ async def process_hls_download(
                 return
             await safe_edit(status_msg, text, reply_markup=cancel_kb)
 
-        try:
-            backup_peer = await _get_backup_group_peer()
-        except Exception as e:
-            await safe_edit(status_msg, f"❌ Gagal mendapat backup group: {_sanitize_error_text(e)}")
-            return
-
         work_dir = tempfile.mkdtemp(prefix="hls_job_")
 
         async def _invoke_download() -> Any:
@@ -1425,12 +1403,12 @@ async def process_hls_download(
                         generate_video_caption(part_filename, exclude_words)
                         if enable_caption else None
                     )
-                    msg_id = None
-                    is_sent_to_bot = False
+                    staged_part = None
                     try:
-                        msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                            bot, user_client, backup_peer, part_streamer,
+                        staged_part, _is_sent_to_bot = await _upload_media_for_user(
+                            bot, user_client, user_id, part_streamer,
                             part_filename, part_size,
+                            stage_only=False,
                             tracker=part_tracker,
                             thumb_raw=part_thumb,
                             video_meta=part_meta,
@@ -1443,36 +1421,14 @@ async def process_hls_download(
                         if hasattr(part_streamer, "close"):
                             await part_streamer.close()
 
-                    if not msg_id:
+                    if not staged_part:
                         await part_tracker.stop(
                             f"❌ Gagal memuat naik bahagian {part_num}."
                         )
                         return
 
-                    await part_tracker.stop(
-                        f"⬆️ Menghantar bahagian {part_num}/{num_parts}…"
-                    )
-                    delivered = await _send_to_user(
-                        bot, user_id, msg_id, is_sent_to_bot, caption=part_caption,
-                    )
-
-                    if delivered:
-                        delivered_count += 1
-                        try:
-                            channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                            link = (
-                                f"https://t.me/c/{channel_id_str}/{msg_id}"
-                                if not is_sent_to_bot else None
-                            )
-                            await log_forward(
-                                message.from_user.username or "Unknown",
-                                msg_id,
-                                part_size,
-                                f"HLS/{part_filename}",
-                                link,
-                            )
-                        except Exception as e:
-                            print(f"[HLS] Part logging error: {e}")
+                    await part_tracker.stop()
+                    delivered_count += 1
 
                     if os.path.exists(part_path):
                         try:
@@ -1527,8 +1483,9 @@ async def process_hls_download(
         )
 
         try:
-            msg_id, is_sent_to_bot = await _upload_file_to_backup(
-                bot, user_client, backup_peer, streamer, file_name, file_size,
+            staged_video, _is_sent_to_bot = await _upload_media_for_user(
+                bot, user_client, user_id, streamer, file_name, file_size,
+                stage_only=False,
                 tracker=tracker,
                 thumb_raw=thumb_raw,
                 video_meta=video_meta,
@@ -1538,42 +1495,15 @@ async def process_hls_download(
             if hasattr(streamer, "close"):
                 await streamer.close()
 
-        if not msg_id:
-            await tracker.stop("❌ Gagal memuat naik ke grup sandaran.")
+        if not staged_video:
+            await tracker.stop("❌ Gagal memuat naik video ke Telegram.")
             return
 
-        await tracker.stop("⬆️ Menghantar ke anda…")
-        delivered = await _send_to_user(
-            bot, user_id, msg_id, is_sent_to_bot, caption=video_caption,
-        )
-
-        if delivered:
-            try:
-                channel_id_str = str(BACKUP_GROUP_ID).replace("-100", "")
-                link = (
-                    f"https://t.me/c/{channel_id_str}/{msg_id}"
-                    if not is_sent_to_bot else None
-                )
-                await log_forward(
-                    message.from_user.username or "Unknown",
-                    msg_id,
-                    file_size,
-                    f"HLS/{file_name}",
-                    link,
-                )
-            except Exception as e:
-                print(f"[HLS] Logging error: {e}")
-
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
-        else:
-            await safe_edit(
-                status_msg,
-                "⚠️ Selesai! Fail telah dimuat naik ke grup sandaran tetapi "
-                "gagal dihantar.",
-            )
+        await tracker.stop()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
 
     except asyncio.CancelledError:
         if tracker:
