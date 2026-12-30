@@ -530,12 +530,12 @@ def _ffmpeg_available() -> bool:
 
 
 def _is_m3u8_path(src: str) -> bool:
-    return (src or "").split("?", 1)[0].lower().endswith((".m3u8", ".m3u"))
+    return (src or "").split("?", 1)[0].rstrip("/").lower().endswith((".m3u8", ".m3u"))
 
 
 def _extension_of(url: str, default: str = ".ts") -> str:
     """Return the (safely recognised) extension of *url*, or *default*."""
-    ext = os.path.splitext((url or "").split("?", 1)[0])[1].lower()
+    ext = os.path.splitext((url or "").split("?", 1)[0].rstrip("/"))[1].lower()
     if 3 <= len(ext) <= 5 and ext[1:].isalnum():
         return ext
     return default
@@ -2467,7 +2467,7 @@ def _is_faststart_mp4_sync(path: str) -> bool:
 
 
 def _infer_stream_type_from_url(url: str, default: str = "hls") -> str:
-    low = (url or "").split("?", 1)[0].lower()
+    low = (url or "").split("?", 1)[0].rstrip("/").lower()
     if low.endswith((".m3u8", ".m3u")) or ".m3u8" in (url or "").lower():
         return "hls"
     if low.endswith(".mpd") or ".mpd?" in (url or "").lower():

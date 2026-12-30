@@ -114,19 +114,23 @@ _PCT_URL = re.compile(r"""https?%3A%2F%2F[^""" + _URL_STOP + r"""&]+""", re.IGNO
 #: JS/JSON player config properties pointing to an m3u8 URL even if ``.m3u8``
 #: sits in a query param or non-terminal path segment.
 _PLAYER_URL_KV = re.compile(
-    r"""(?:["']?(?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url)["']?\s*[:=]|["'](?:src|source|url)["']?\s*:)\s*"""
+    r"""(?<![A-Za-z0-9_$-])(?:(?:["'](?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url)["']|(?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url))\s*[:=]|["'](?:src|source|url)["']\s*:)\s*"""
     r"""(?:"([^"\\<>]+\.m3u8?[^"\\<>]*)"|'([^'\\<>]+\.m3u8?[^'\\<>]*)')""",
     re.IGNORECASE,
 )
 
 #: Explicit player config keys that may hold an extensionless HLS/DASH/MP4 URL.
 _PLAYER_ANY_URL_KV = re.compile(
-    r"""["']?(?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url|videoUrl|video_url|contentUrl|dash|mpd|mp4|video_src|src_hls)["']?\s*[:=]\s*"""
+    r"""(?<![A-Za-z0-9_$-])(?:["'](?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url|videoUrl|video_url|video_alt_url\d*|contentUrl|dash|mpd|mp4|video_src|src_hls)["']|(?:file|hls|hlsUrl|hls_url|stream|streamUrl|stream_url|manifest|manifestUrl|playlist|playlistUrl|m3u8|m3u8Url|videoUrl|video_url|video_alt_url\d*|contentUrl|dash|mpd|mp4|video_src|src_hls))\s*[:=]\s*"""
     r"""(?:"((?:https?:)?//[^"\\<>\s]+|/[^"\\<>\s]+)"|'((?:https?:)?//[^'\\<>\s]+|/[^'\\<>\s]+)')""",
     re.IGNORECASE,
 )
 
-#: ``<video>`` and ``<source>`` tags.
+#: ``<video>`` blocks and standalone ``<video>`` / ``<source>`` tags.
+_VIDEO_BLOCK_RE = re.compile(
+    r"""<video\b([^>]*)>([\s\S]*?)</video>""",
+    re.IGNORECASE,
+)
 _MEDIA_TAG_RE = re.compile(
     r"""<(?:video|source)\b([^>]+)>""",
     re.IGNORECASE,
@@ -139,6 +143,22 @@ _ATTR_TYPE_RE = re.compile(
     r"""\btype\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))""",
     re.IGNORECASE,
 )
+_ATTR_QUALITY_RE = re.compile(
+    r"""\b(?:label|res|size|quality|data-res|data-quality|title)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))""",
+    re.IGNORECASE,
+)
+_ATTR_DISABLED_RE = re.compile(
+    r"""\bdata-(?:disabled|upsell)\s*=\s*(?:"(?:1|true)"|'(?:1|true)'|1\b|true\b)""",
+    re.IGNORECASE,
+)
+_AD_VIDEO_ATTR_RE = re.compile(
+    r"""\b(?:class|id)\s*=\s*(?:"[^"]*\b(?:ad|ads|banner|promo|sponsor|preroll|vast|exo|native-ad)\b[^"]*"|'[^']*\b(?:ad|ads|banner|promo|sponsor|preroll|vast|exo|native-ad)\b[^']*')""",
+    re.IGNORECASE,
+)
+_PLAYER_VIDEO_ATTR_RE = re.compile(
+    r"""\b(?:video-js|jw-video|plyr|fp-engine|dplayer|art-video|vjs-tech|player)\b""",
+    re.IGNORECASE,
+)
 
 #: Page-relative manifest/video paths, e.g. ``/hls/1234/master.m3u8``.
 _REL_MANIFEST = re.compile(
@@ -147,9 +167,43 @@ _REL_MANIFEST = re.compile(
     re.IGNORECASE,
 )
 
-#: ``<iframe src=...>`` / ``<embed src=...>`` (plus ``data-src=`` / ``data-embed=`` lazy embeds).
-_EMBED = re.compile(
-    r"""<(?:iframe|embed)\b[^>]*?\b(?:data-(?:src|embed|url|iframe|player)|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))""",
+#: ``<iframe ...>`` / ``<embed ...>`` full tag matcher (for dimension/ad inspection).
+_EMBED_TAG_RE = re.compile(
+    r"""<(?:iframe|embed)\b([^>]*)>""",
+    re.IGNORECASE,
+)
+_EMBED_SRC_ATTR_RE = re.compile(
+    r"""\b(?:data-(?:src|embed|url|iframe|player)|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))""",
+    re.IGNORECASE,
+)
+_EMBED_DIM_W_RE = re.compile(r"""\bwidth\s*=\s*["']?(\d+)(?:px)?["']?(?!\s*%)""", re.IGNORECASE)
+_EMBED_DIM_H_RE = re.compile(r"""\bheight\s*=\s*["']?(\d+)(?:px)?["']?(?!\s*%)""", re.IGNORECASE)
+_EMBED_AD_ATTR_RE = re.compile(
+    r"""\b(?:class|id|name|title)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+    re.IGNORECASE,
+)
+_EMBED_AD_TOKEN_RE = re.compile(
+    r"""(?:\b(?:na|ad|ads|adframe|advertisement|banner|sponsor|promo|popunder|exo|asg|ourdreamai)\b|^spot\s+\d+$)""",
+    re.IGNORECASE,
+)
+_EMBED_HIDDEN_STYLE_RE = re.compile(
+    r"""\bstyle\s*=\s*(?:"[^"]*(?:display\s*:\s*none|visibility\s*:\s*hidden|width\s*:\s*[01]px|height\s*:\s*[01]px)[^"]*"|'[^']*(?:display\s*:\s*none|visibility\s*:\s*hidden|width\s*:\s*[01]px|height\s*:\s*[01]px)[^']*')""",
+    re.IGNORECASE,
+)
+_EMBED_AD_URL_RE = re.compile(
+    r"""(?:/api/spots/|/spots/|/adframe|/ad_iframe|/banners/|/native-ad|/outstream|[?&](?:placement|spot_id|spotid|zone_id|zoneid|adzone|ad_unit|banner_id|campaign_id|aff_id|click_url)=)""",
+    re.IGNORECASE,
+)
+_KVS_LICENSE_RE = re.compile(
+    r"""\blicense_code\s*[:=]\s*["'](\$?[0-9]{10,32})["']""",
+    re.IGNORECASE,
+)
+_KVS_FUNC_URL_RE = re.compile(
+    r"""(?:\b(video_(?:url|alt_url\d*))\s*[:=]\s*)?["']function/0/((?:https?:)?//[^"'\\<>\s]+|/[^"'\\<>\s]+)["']""",
+    re.IGNORECASE,
+)
+_KVS_LABEL_RE = re.compile(
+    r"""\b(video_(?:url|alt_url\d*))_text\s*[:=]\s*["']([^"'\\]{1,32})["']""",
     re.IGNORECASE,
 )
 
@@ -225,7 +279,7 @@ _PLAYER_MARKERS = (
     "<video", "player", "<iframe", "p,a,c,k,e,d",
 )
 
-#: Known ad/tracker/captcha/widget hosts to ignore for embed hops & deprioritize for streams.
+#: Known ad/tracker/captcha/widget hosts to ignore for embed hops & exclude from streams.
 _AD_HOST_PARTS = (
     "doubleclick", "googlesyndication", "google-analytics", "googletagmanager",
     "adsbygoogle", "adservice", "popads", "popcash", "propellerads",
@@ -233,6 +287,14 @@ _AD_HOST_PARTS = (
     "facebook.net", "criteo", "taboola", "outbrain", "openfpcdn",
     "histats", "yandex.ru/metrika", "mc.yandex", "adnxs", "pubmatic",
     "rubiconproject", "smartadserver", "mgid.com", "revcontent",
+    "adspyglass", "tapioni", "labadena", "velvetloom", "ourdreamai",
+    "tsyndicate", "trafficstars", "realsrv", "magsrv", "exosrv",
+    "adsco", "ero-advertising", "eroadvertising", "plugrush",
+    "clickadu", "galaksion", "bidgear", "bidvertiser", "richads",
+    "evadav", "rollerads", "mondiad", "onclkds", "onclickads",
+    "onclickalgo", "acscdn", "alwingulla", "imasdk.googleapis.com",
+    "stripchat", "chaturbate", "bongacams", "livejasmin", "myfreecams",
+    "cam4", "xlovecam", "jerkmate", "camsoda", "flirt4free", "streamate",
 )
 
 _NON_PLAYER_EMBED_PARTS = (
@@ -243,10 +305,19 @@ _NON_PLAYER_EMBED_PARTS = (
     "intercom.io", "zendesk.com", "crisp.chat", "stripe.com",
 )
 
-_AD_STREAM_MARKERS = (
-    "/vast", "preroll", "/ads/", "adserver", "doubleclick", "googlesyndication",
-    "preview.", "/preview/", "trailer", "teaser", "/thumbs/", "sprite",
+_HARD_AD_STREAM_MARKERS = (
+    "/vast", "vast.xml", "preroll", "pre-roll", "midroll", "/ads/", "/ad/",
+    "adserver", "adtag", "doubleclick", "googlesyndication", "/popunder",
+    "/banners/", "/spots/", "placement=",
 )
+
+_PREVIEW_STREAM_MARKERS = (
+    "/preview/", "preview.", "_preview.", "-preview.", "/previews/",
+    "/videos_screenshots/", "/thumbs/", "/thumbnails/", "sprite",
+    "_trailer.", "-trailer.", "teaser",
+)
+
+_AD_STREAM_MARKERS = _HARD_AD_STREAM_MARKERS + _PREVIEW_STREAM_MARKERS
 
 _USELESS_TITLES = {
     "just a moment...", "attention required!", "403 forbidden", "404 not found",
@@ -552,11 +623,22 @@ def _clean_candidate(raw: str, base_url: str) -> str:
     return joined if _safe_urlsplit(joined) else ""
 
 
+def _normalized_path_low(url_or_parts: Any) -> str:
+    """Return lowercased URL path with trailing slashes stripped (``"/"`` -> ``""``)."""
+    if isinstance(url_or_parts, SplitResult):
+        parts = url_or_parts
+    else:
+        parts = _safe_urlsplit(str(url_or_parts or ""))
+    if parts is None:
+        return ""
+    return (parts.path or "").rstrip("/").lower()
+
+
 def _is_static_asset_url(url: str) -> bool:
     parts = _safe_urlsplit(url)
     if parts is None:
         return True
-    path_low = (parts.path or "").lower()
+    path_low = _normalized_path_low(parts)
     return path_low.endswith(_STATIC_ASSET_EXTS)
 
 
@@ -568,10 +650,30 @@ def _is_ad_url(url: str) -> bool:
     return any(part in host for part in _AD_HOST_PARTS)
 
 
-def _is_non_player_embed(url: str) -> bool:
+def _is_ad_stream_url(url: str) -> bool:
+    """True when *url* clearly belongs to an ad server, VAST/preroll, or ad widget."""
     if _is_ad_url(url):
         return True
-    low = url.lower()
+    low = (url or "").lower()
+    return any(marker in low for marker in _HARD_AD_STREAM_MARKERS)
+
+
+def _is_preview_stream_url(url: str, base_url: str = "") -> bool:
+    """True when *url* looks like a sidebar hover-preview/thumbnail clip."""
+    low = (url or "").lower()
+    base_low = (base_url or "").lower()
+    for marker in _PREVIEW_STREAM_MARKERS:
+        if marker in low and marker not in base_low:
+            return True
+    return False
+
+
+def _is_non_player_embed(url: str) -> bool:
+    if _is_ad_stream_url(url):
+        return True
+    low = (url or "").lower()
+    if _EMBED_AD_URL_RE.search(low):
+        return True
     return any(part in low for part in _NON_PLAYER_EMBED_PARTS)
 
 
@@ -580,7 +682,7 @@ def _looks_like_stream(url: str, *, allow_query_m3u8: bool = False) -> bool:
     parts = _safe_urlsplit(url)
     if parts is None:
         return False
-    path_low = parts.path.lower()
+    path_low = _normalized_path_low(parts)
     if path_low.endswith(HLS_EXTENSIONS + OTHER_STREAM_EXTENSIONS):
         return True
     if allow_query_m3u8 and (".m3u8" in url.lower() or ".m3u" in path_low):
@@ -593,20 +695,177 @@ def _looks_like_extensionless_stream(url: str) -> bool:
     parts = _safe_urlsplit(url)
     if parts is None or parts.scheme.lower() not in ("http", "https") or not parts.netloc:
         return False
-    if _is_ad_url(url) or _is_static_asset_url(url):
+    if _is_ad_stream_url(url) or _is_static_asset_url(url):
         return False
-    path_low = (parts.path or "").lower()
-    if path_low in ("", "/") or path_low.endswith((".html", ".htm", ".php", ".asp", ".aspx")):
+    low_full = url.lower()
+    if any(tok in low_full for tok in ("%id%", "%25id%25", "{", "}")):
+        return False
+    raw_path = (parts.path or "").lower()
+    path_low = raw_path.rstrip("/")
+    if not path_low or path_low.endswith((".html", ".htm", ".php", ".asp", ".aspx")):
         # Allow .php only when it looks like a stream endpoint with query params.
         if not (path_low.endswith(".php") and parts.query):
             return False
+    # Directory-style navigation routes like /my/ or /categories/ (trailing / with
+    # no query string and no media extension before /) are webpages, not streams.
+    if raw_path.endswith("/") and not parts.query and not path_low.endswith(
+        HLS_EXTENSIONS + OTHER_STREAM_EXTENSIONS
+    ):
+        return False
     return True
 
 
-def _rank(url: str) -> Tuple[int, int, int, int, int]:
-    """Sort key: HLS > extensionless player stream > DASH > direct video; non-ad first."""
+_QUALITY_HEIGHT_RE = re.compile(
+    r"""(?<![0-9])(2160|1440|1080|720|540|480|360|240|144)p?\b""",
+    re.IGNORECASE,
+)
+_URL_QUALITY_RE = re.compile(
+    r"""(?:[/_.-](2160|1440|1080|720|540|480|360|240)p(?![a-z0-9])|[?&](?:q|quality|res)=(4k|uhd|fhd|hd|2160p?|1440p?|1080p?|720p?|480p?|360p?|240p?)(?:&|$))""",
+    re.IGNORECASE,
+)
+
+
+def _parse_height_hint(text: str, *, from_url: bool = False) -> int:
+    """Parse a vertical resolution hint (e.g. ``'2160p'``/``'4K'`` -> ``2160``), else ``0``."""
+    raw = (text or "").strip().lower()
+    if not raw:
+        return 0
+    if from_url:
+        m = _URL_QUALITY_RE.search(raw)
+        if not m:
+            return 0
+        tok = (m.group(1) or m.group(2) or "").lower().rstrip("p")
+    else:
+        if raw in ("4k", "uhd", "ultra hd", "2160", "2160p"):
+            return 2160
+        if raw in ("2k", "qhd", "1440", "1440p"):
+            return 1440
+        if raw in ("fhd", "fullhd", "full hd", "1080", "1080p"):
+            return 1080
+        if raw in ("hd", "720", "720p"):
+            return 720
+        m = _QUALITY_HEIGHT_RE.search(raw)
+        if not m:
+            return 0
+        tok = m.group(1)
+    if tok in ("4k", "uhd"):
+        return 2160
+    if tok == "fhd":
+        return 1080
+    if tok == "hd":
+        return 720
+    try:
+        return int(tok)
+    except ValueError:
+        return 0
+
+
+def _kvs_unscramble_url(video_url: str, license_code: str) -> str:
+    """Decode a KVS ``function/0/https://.../get_file/...`` obfuscated URL."""
+    if not video_url or not video_url.lower().startswith("function/0/"):
+        return video_url
+    inner = video_url[len("function/0/"):]
+    digits = (license_code or "").replace("$", "").strip()
+    if not digits.isdigit() or len(digits) < 12:
+        return inner
+    try:
+        license_values = [int(ch) for ch in digits]
+        modlicense = digits.replace("0", "1")
+        center = len(modlicense) // 2
+        fronthalf = int(modlicense[: center + 1])
+        backhalf = int(modlicense[center:])
+        modlicense = str(4 * abs(fronthalf - backhalf))[: center + 1]
+        if (len(modlicense) - 1) + 3 >= len(license_values):
+            return inner
+        license_token = [
+            (license_values[idx + offset] + current) % 10
+            for idx, current in enumerate(int(c) for c in modlicense)
+            for offset in range(4)
+        ]
+        if len(license_token) < 32:
+            return inner
+        parsed = _safe_urlsplit(inner)
+        if parsed is None:
+            return inner
+        parts = parsed.path.split("/")
+        hash_idx = -1
+        if len(parts) > 3 and re.match(r"^[0-9a-fA-F]{32}", parts[3]):
+            hash_idx = 3
+        else:
+            for idx_p, seg in enumerate(parts):
+                if re.match(r"^[0-9a-fA-F]{32}", seg):
+                    hash_idx = idx_p
+                    break
+        if hash_idx < 0:
+            return inner
+        hash_ = parts[hash_idx][:32]
+        indices = list(range(32))
+        accum = 0
+        for src in range(31, -1, -1):
+            accum += license_token[src]
+            dest = (src + accum) % 32
+            indices[src], indices[dest] = indices[dest], indices[src]
+        parts[hash_idx] = "".join(hash_[i] for i in indices) + parts[hash_idx][32:]
+        from urllib.parse import urlunsplit
+        return urlunsplit((parsed.scheme, parsed.netloc, "/".join(parts), parsed.query, parsed.fragment))
+    except Exception:
+        return inner
+
+
+def _extract_kvs_streams(html: str, base_url: str) -> Tuple[List[Tuple[str, int]], set[str]]:
+    """Return ``([(decoded_url, height_hint), ...], scrambled_raw_urls)`` for KVS pages."""
+    if not html or "function/0/" not in html:
+        return [], set()
+    lic_match = _KVS_LICENSE_RE.search(html)
+    if not lic_match:
+        return [], set()
+    license_code = lic_match.group(1)
+    labels: Dict[str, int] = {}
+    for lm in _KVS_LABEL_RE.finditer(html):
+        labels[lm.group(1).lower()] = _parse_height_hint(lm.group(2))
+
+    decoded: List[Tuple[str, int]] = []
+    scrambled: set[str] = set()
+    for m in _KVS_FUNC_URL_RE.finditer(html):
+        key = (m.group(1) or "").lower()
+        inner_raw = _unescape(m.group(2) or "")
+        if not inner_raw:
+            continue
+        cleaned_raw = _clean_candidate(inner_raw, base_url)
+        if cleaned_raw:
+            scrambled.add(cleaned_raw)
+        real_raw = _kvs_unscramble_url(f"function/0/{inner_raw}", license_code)
+        real_url = _clean_candidate(real_raw, base_url)
+        if real_url:
+            h = labels.get(key, 0) or _parse_height_hint(real_url, from_url=True)
+            decoded.append((real_url, h))
+    return decoded, scrambled
+
+
+def _height_sort_pair(height: int, max_height: int) -> Tuple[int, int]:
+    """Order heights: highest first (or highest ``<= max_height`` when capped)."""
+    if height <= 0:
+        return (1, 0)
+    if max_height > 0:
+        if height <= max_height:
+            return (0, -height)
+        return (2, height)
+    return (0, -height)
+
+
+def _rank_with_meta(
+    url: str,
+    *,
+    provenance: int = 2,
+    height: int = 0,
+    disabled: int = 0,
+    order_idx: int = 0,
+    max_height: int = 0,
+    base_url: str = "",
+) -> Tuple[int, int, int, int, int, int, int, int, int]:
+    """Sort key: HLS > extensionless player stream > DASH > direct video; quality & provenance aware."""
     parts = _safe_urlsplit(url)
-    path = (parts.path if parts is not None else "").lower()
+    path = _normalized_path_low(parts) if parts is not None else ""
     host = (parts.hostname if parts is not None else "") or ""
     low_full = url.lower()
     if path.endswith(HLS_EXTENSIONS) or ".m3u8" in low_full:
@@ -622,14 +881,22 @@ def _rank(url: str) -> Tuple[int, int, int, int, int]:
         1
         if (
             any(part in host for part in _AD_HOST_PARTS)
-            or any(marker in low_full for marker in _AD_STREAM_MARKERS)
+            or any(marker in low_full for marker in _HARD_AD_STREAM_MARKERS)
+            or _is_preview_stream_url(url, base_url)
         )
         else 0
     )
     term = path.rsplit("/", 1)[-1]
     is_master = 0 if ("master" in term or "manifest" in term or "playlist" in term) else 1
+    eff_height = height or _parse_height_hint(url, from_url=True)
+    h_bucket, h_order = _height_sort_pair(eff_height, max_height)
     has_query = 0 if "?" in url else 1
-    return (tier, is_junk, is_master, has_query, len(url))
+    return (tier, is_junk, disabled, is_master, provenance, h_bucket, h_order, has_query, order_idx)
+
+
+def _rank(url: str) -> Tuple[int, int, int, int, int, int, int, int, int]:
+    """Backward-compatible single-argument sort key wrapper."""
+    return _rank_with_meta(url)
 
 
 def _decoded_blobs(text: str, limit: int = 12) -> List[str]:
@@ -818,25 +1085,48 @@ def _scan_text_for_streams(
     add_fn: Any,
     *,
     allow_extensionless: bool = True,
+    base_provenance: int = 2,
 ) -> None:
     """Scan a single decoded/unpacked text block for stream URLs."""
     for match in _ABS_URL.finditer(text):
-        add_fn(match.group(0))
+        add_fn(match.group(0), provenance=base_provenance, drop_preview=True)
     for match in _REL_MANIFEST.finditer(text):
-        add_fn(match.group(1))
+        add_fn(match.group(1), provenance=base_provenance, drop_preview=True)
     for match in _PLAYER_URL_KV.finditer(text):
         raw_kv = match.group(1) or match.group(2) or ""
         if "%3a%2f%2f" in raw_kv.lower():
             continue
-        add_fn(raw_kv, allow_query_m3u8=True)
+        add_fn(raw_kv, allow_query_m3u8=True, provenance=min(base_provenance, 0), drop_preview=True)
     for match in _PCT_URL.finditer(text):
-        add_fn(unquote(match.group(0)), allow_query_m3u8=True)
+        add_fn(unquote(match.group(0)), allow_query_m3u8=True, provenance=base_provenance, drop_preview=True)
     if allow_extensionless:
         for match in _PLAYER_ANY_URL_KV.finditer(text):
             raw_kv = match.group(1) or match.group(2) or ""
             if "%3a%2f%2f" in raw_kv.lower():
                 continue
-            add_fn(raw_kv, allow_query_m3u8=True, allow_extensionless=True)
+            add_fn(
+                raw_kv,
+                allow_query_m3u8=True,
+                allow_extensionless=True,
+                provenance=min(base_provenance, 0),
+                drop_preview=True,
+            )
+
+
+def _is_ad_video_tag(video_attrs: str) -> bool:
+    """True when a ``<video>`` element looks like an inline muted looping ad banner."""
+    if not video_attrs:
+        return False
+    if _AD_VIDEO_ATTR_RE.search(video_attrs):
+        return True
+    low = video_attrs.lower()
+    if _PLAYER_VIDEO_ATTR_RE.search(low):
+        return False
+    has_controls = bool(re.search(r"\bcontrols\b", low))
+    has_loop = bool(re.search(r"\bloop\b", low))
+    has_muted = bool(re.search(r"\bmuted\b", low))
+    has_autoplay = bool(re.search(r"\bautoplay\b", low))
+    return (not has_controls) and has_loop and has_muted and has_autoplay
 
 
 def find_manifests(html: str, base_url: str, limit: int = 3) -> List[str]:
@@ -844,87 +1134,151 @@ def find_manifests(html: str, base_url: str, limit: int = 3) -> List[str]:
 
     Handles plain URLs, escaped slashes, hex/unicode escapes, HTML entities,
     percent-encoded URLs, protocol/page-relative paths, base64 blobs, VOE JSON
-    configs, Dean Edwards ``p,a,c,k,e,d`` JS packers, ``atob``/``fromCharCode``/
-    string concatenation/reversed URLs, JSON-LD / ``__NEXT_DATA__``, OpenGraph
-    video tags, ``<video>/<source>`` tags, and extensionless player-config URLs.
+    configs, KVS ``function/0/`` license_code URLs, Dean Edwards ``p,a,c,k,e,d``
+    JS packers, ``atob``/``fromCharCode``/string concatenation/reversed URLs,
+    JSON-LD / ``__NEXT_DATA__``, OpenGraph video tags, ``<video>/<source>`` tags,
+    and extensionless player-config URLs — while excluding ad/VAST/preview clips.
     """
     if not html:
         return []
 
     text = _unescape(html)
     found: List[str] = []
-    seen: set[str] = set()
+    # url -> [provenance, height, disabled, order_idx]
+    meta_by_url: Dict[str, List[int]] = {}
+
+    kvs_streams, kvs_scrambled = _extract_kvs_streams(text, base_url)
 
     def _add(
         raw: str,
         *,
         allow_query_m3u8: bool = False,
         allow_extensionless: bool = False,
+        provenance: int = 2,
+        height: int = 0,
+        disabled: int = 0,
+        drop_preview: bool = False,
     ) -> None:
         try:
             url = _clean_candidate(raw, base_url)
         except ValueError:
             return
-        if not url or url in seen:
+        if not url or url in kvs_scrambled:
+            return
+        if _is_ad_stream_url(url):
+            return
+        if drop_preview and _is_preview_stream_url(url, base_url):
             return
         ok = _looks_like_stream(url, allow_query_m3u8=allow_query_m3u8)
         if not ok and allow_extensionless:
             ok = _looks_like_extensionless_stream(url)
         if not ok:
             return
-        seen.add(url)
+        existing = meta_by_url.get(url)
+        if existing is not None:
+            # Keep the strongest provenance and best quality metadata discovered.
+            if provenance < existing[0]:
+                existing[0] = provenance
+            if height > existing[1]:
+                existing[1] = height
+            if disabled == 0 and existing[2] == 1:
+                existing[2] = 0
+            return
+        meta_by_url[url] = [provenance, height, disabled, len(found)]
         found.append(url)
 
-    # 1. Raw unescaped HTML / JS
-    _scan_text_for_streams(text, base_url, _add, allow_extensionless=True)
+    # 1. KVS function/0/ decoded streams (highest confidence)
+    for kvs_url, kvs_h in kvs_streams:
+        _add(kvs_url, allow_query_m3u8=True, allow_extensionless=True, provenance=0, height=kvs_h)
 
-    # 2. <video> / <source> tags (allow extensionless URLs unless type is non-media)
-    for m in _MEDIA_TAG_RE.finditer(text):
-        attrs = m.group(1)
+    # 2. <video> blocks & <source> tags (respecting ad-banner videos & quality labels)
+    video_blocks = list(_VIDEO_BLOCK_RE.finditer(text))
+    has_non_ad_video = any(not _is_ad_video_tag(vb.group(1)) for vb in video_blocks)
+    consumed_spans: List[Tuple[int, int]] = []
+
+    def _add_media_tag_attrs(attrs: str, *, is_ad_video: bool) -> None:
         sm = _ATTR_SRC_RE.search(attrs)
         if not sm:
-            continue
+            return
         raw_src = sm.group(1) or sm.group(2) or sm.group(3) or ""
         tm = _ATTR_TYPE_RE.search(attrs)
         mtype = (tm.group(1) or tm.group(2) or tm.group(3) or "").lower() if tm else ""
         if mtype.startswith(("image/", "text/", "audio/")):
-            continue
-        _add(raw_src, allow_query_m3u8=True, allow_extensionless=True)
+            return
+        qm = _ATTR_QUALITY_RE.search(attrs)
+        q_raw = (qm.group(1) or qm.group(2) or qm.group(3) or "") if qm else ""
+        h_hint = _parse_height_hint(q_raw)
+        is_dis = 1 if _ATTR_DISABLED_RE.search(attrs) else 0
+        _add(
+            raw_src,
+            allow_query_m3u8=True,
+            allow_extensionless=True,
+            provenance=2 if is_ad_video else 0,
+            height=h_hint,
+            disabled=is_dis,
+            drop_preview=is_ad_video,
+        )
 
-    # 3. OpenGraph / Twitter meta video tags
+    for vb in video_blocks:
+        v_attrs, v_inner = vb.group(1), vb.group(2)
+        is_ad_vid = _is_ad_video_tag(v_attrs)
+        consumed_spans.append((vb.start(), vb.end()))
+        if is_ad_vid and has_non_ad_video:
+            continue
+        _add_media_tag_attrs(v_attrs, is_ad_video=is_ad_vid)
+        for sm_tag in _MEDIA_TAG_RE.finditer(v_inner):
+            _add_media_tag_attrs(sm_tag.group(1), is_ad_video=is_ad_vid)
+
+    # Standalone <video> / <source> tags outside matched <video>...</video> blocks
+    for m in _MEDIA_TAG_RE.finditer(text):
+        pos = m.start()
+        if any(a <= pos < b for a, b in consumed_spans):
+            continue
+        attrs = m.group(1)
+        is_ad_vid = _is_ad_video_tag(attrs)
+        if is_ad_vid and has_non_ad_video:
+            continue
+        _add_media_tag_attrs(attrs, is_ad_video=is_ad_vid)
+
+    # 3. Raw unescaped HTML / JS
+    _scan_text_for_streams(text, base_url, _add, allow_extensionless=True, base_provenance=2)
+
+    # 4. OpenGraph / Twitter meta video tags
     meta = _parse_meta_tags(html)
     for mkey in ("og:video", "og:video:url", "og:video:secure_url"):
         for val in meta.get(mkey, []):
-            _add(val, allow_query_m3u8=True, allow_extensionless=False)
+            _add(val, allow_query_m3u8=True, allow_extensionless=False, provenance=0, drop_preview=True)
 
-    # 4. Dean Edwards p,a,c,k,e,d unpacked scripts
+    # 5. Dean Edwards p,a,c,k,e,d unpacked scripts
     unpacked_blocks = unpack_packer(html)
     for block in unpacked_blocks:
         unesc_block = _unescape(block)
-        _scan_text_for_streams(unesc_block, base_url, _add, allow_extensionless=True)
+        _scan_text_for_streams(unesc_block, base_url, _add, allow_extensionless=True, base_provenance=1)
         for trick in _decode_js_tricks(unesc_block, limit=8):
-            _scan_text_for_streams(trick, base_url, _add, allow_extensionless=True)
+            _scan_text_for_streams(trick, base_url, _add, allow_extensionless=True, base_provenance=1)
         for blob in _decoded_blobs(unesc_block, limit=6):
-            _scan_text_for_streams(blob, base_url, _add, allow_extensionless=True)
+            _scan_text_for_streams(blob, base_url, _add, allow_extensionless=True, base_provenance=1)
 
-    # 5. Generic JS tricks (atob, String.fromCharCode, string concat, reversed URLs)
+    # 6. Generic JS tricks (atob, String.fromCharCode, string concat, reversed URLs)
     for trick in _decode_js_tricks(text):
-        _scan_text_for_streams(trick, base_url, _add, allow_extensionless=True)
+        _scan_text_for_streams(trick, base_url, _add, allow_extensionless=True, base_provenance=1)
 
-    # 6. Base64 config blobs
+    # 7. Base64 config blobs
     for blob in _decoded_blobs(text):
-        _scan_text_for_streams(blob, base_url, _add, allow_extensionless=True)
+        _scan_text_for_streams(blob, base_url, _add, allow_extensionless=True, base_provenance=1)
 
-    # 7. Structured JSON (JSON-LD, __NEXT_DATA__, application/json)
+    # 8. Structured JSON (JSON-LD, __NEXT_DATA__, application/json)
     for obj in _extract_json_scripts(html):
         for candidate in _iter_structured_json_urls(obj, keys=_STREAM_JSON_KEYS):
             _add(
                 _unescape(candidate),
                 allow_query_m3u8=True,
                 allow_extensionless=False,
+                provenance=0,
+                drop_preview=True,
             )
 
-    # 8. VOE obfuscated JSON config blobs
+    # 9. VOE obfuscated JSON config blobs
     for vblob in _decoded_voe_json_blobs(html):
         try:
             vobj = json.loads(vblob)
@@ -933,11 +1287,45 @@ def find_manifests(html: str, base_url: str, limit: int = 3) -> List[str]:
         if vobj is not None:
             for candidate in _iter_voe_json_urls(vobj):
                 if ".m3u8" in candidate.lower() or candidate.lower().startswith(("http://", "https://", "/")):
-                    _add(candidate, allow_query_m3u8=True, allow_extensionless=False)
-        _scan_text_for_streams(_unescape(vblob), base_url, _add, allow_extensionless=False)
+                    _add(candidate, allow_query_m3u8=True, allow_extensionless=False, provenance=0)
+        _scan_text_for_streams(_unescape(vblob), base_url, _add, allow_extensionless=False, base_provenance=1)
 
-    found.sort(key=_rank)
+    max_h = int(getattr(_app_config, "HLS_MAX_HEIGHT", 0) or 0)
+    found.sort(
+        key=lambda u: _rank_with_meta(
+            u,
+            provenance=meta_by_url[u][0],
+            height=meta_by_url[u][1],
+            disabled=meta_by_url[u][2],
+            order_idx=meta_by_url[u][3],
+            max_height=max_h,
+            base_url=base_url,
+        )
+    )
     return found[:max(1, limit)]
+
+
+def _is_ad_iframe_tag(attrs: str) -> bool:
+    """True when ``<iframe>`` / ``<embed>`` attributes indicate an ad banner or hidden pixel."""
+    if not attrs:
+        return False
+    if _EMBED_HIDDEN_STYLE_RE.search(attrs):
+        return True
+    wm = _EMBED_DIM_W_RE.search(attrs)
+    hm = _EMBED_DIM_H_RE.search(attrs)
+    w = int(wm.group(1)) if wm else None
+    h = int(hm.group(1)) if hm else None
+    if w is not None and w <= 220:
+        return True
+    if h is not None and h <= 130:
+        return True
+    if w is not None and h is not None and (w, h) in ((300, 250), (336, 280), (250, 250), (200, 200)):
+        return True
+    for am in _EMBED_AD_ATTR_RE.finditer(attrs):
+        val = (am.group(1) if am.group(1) is not None else (am.group(2) or "")).strip()
+        if val and _EMBED_AD_TOKEN_RE.search(val):
+            return True
+    return False
 
 
 def find_embed_urls(html: str, base_url: str, limit: int = 4) -> List[str]:
@@ -949,8 +1337,10 @@ def find_embed_urls(html: str, base_url: str, limit: int = 4) -> List[str]:
     ranked: List[Tuple[int, int, str]] = []
     seen: set[str] = set()
     base_clean = (base_url or "").split("#", 1)[0]
+    base_parts = _safe_urlsplit(base_url)
+    base_host = (base_parts.hostname or "").lower() if base_parts else ""
 
-    def _add_embed(raw: str, *, boost: int = 0) -> None:
+    def _add_embed(raw: str, *, boost: int = 0, iframe_attrs: str = "") -> None:
         try:
             url = _clean_candidate(raw, base_url)
         except ValueError:
@@ -964,18 +1354,43 @@ def find_embed_urls(html: str, base_url: str, limit: int = 4) -> List[str]:
         # Don't treat direct stream URLs as HTML embeds.
         if _looks_like_stream(url):
             return
-        seen.add(url)
+
         low = url.lower()
-        if any(k in low for k in ("/embed", "/player", "/e/", "/v/", "/play", "embed", "player", "stream", "video")):
+        has_player_kw = any(
+            k in low for k in ("/embed", "/player", "/e/", "/v/", "/play", "/watch", "embed", "player", "stream", "video")
+        )
+        u_parts = _safe_urlsplit(url)
+        u_host = (u_parts.hostname or "").lower() if u_parts else ""
+        same_host = bool(base_host and u_host and (u_host == base_host or u_host.endswith("." + base_host)))
+
+        if iframe_attrs:
+            attrs_low = iframe_attrs.lower()
+            has_fullscreen = "allowfullscreen" in attrs_low
+            has_no_scroll = bool(re.search(r"""scrolling\s*=\s*["']?no\b""", attrs_low))
+            # Cross-domain non-fullscreen scrolling="no" iframes without player URL
+            # keywords are almost always native ad / social widgets.
+            if not same_host and not has_fullscreen and not has_player_kw and has_no_scroll:
+                return
+
+        seen.add(url)
+        if same_host and has_player_kw:
+            priority = -2 - boost
+        elif has_player_kw:
             priority = 0 - boost
         else:
             priority = 1 - boost
         ranked.append((priority, len(url), url))
 
-    # 1. <iframe> / <embed> tags (src, data-src, data-embed, data-player, data-url)
-    for match in _EMBED.finditer(text):
-        raw = match.group(1) or match.group(2) or match.group(3) or ""
-        _add_embed(raw)
+    # 1. <iframe> / <embed> tags (inspecting dimensions, ad tokens, and attributes)
+    for tag_m in _EMBED_TAG_RE.finditer(text):
+        attrs = tag_m.group(1) or ""
+        if _is_ad_iframe_tag(attrs):
+            continue
+        sm = _EMBED_SRC_ATTR_RE.search(attrs)
+        if not sm:
+            continue
+        raw = sm.group(1) or sm.group(2) or sm.group(3) or ""
+        _add_embed(raw, iframe_attrs=attrs)
 
     # 2. <meta http-equiv="refresh"> redirects
     for match in _META_REFRESH_RE.finditer(html):
@@ -1249,7 +1664,11 @@ def _collect_cookies(
 
 def _is_non_hls_media_url(url: str) -> bool:
     parts = _safe_urlsplit(url)
-    path_low = (parts.path if parts is not None else url.split("?", 1)[0]).lower()
+    path_low = (
+        _normalized_path_low(parts)
+        if parts is not None
+        else url.split("?", 1)[0].rstrip("/").lower()
+    )
     if ".m3u8" in url.lower() or path_low.endswith((".m3u8", ".m3u")):
         return False
     return path_low.endswith(OTHER_STREAM_EXTENSIONS)
@@ -1326,7 +1745,12 @@ async def _first_valid_stream(
                 break
             except ValueError as ve:
                 # HlsHttpError is handled above; here ValueError means non-playlist Content-Type or size.
-                if can_probe and "Non-playlist Content-Type" in str(ve):
+                ve_msg = str(ve)
+                if can_probe and (
+                    "Non-playlist Content-Type" in ve_msg
+                    or "Playlist response too large" in ve_msg
+                    or "Playlist response exceeded" in ve_msg
+                ):
                     try:
                         probe = await probe_fn(url, headers=req_hdrs if supports_headers else None)
                         if probe.stream_type in ("direct", "dash"):

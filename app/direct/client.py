@@ -236,6 +236,31 @@ class DirectLinkClient:
 
         session = await self._get_session()
 
+        def _build_meta(resp: aiohttp.ClientResponse) -> Dict[str, object]:
+            final_url = str(resp.url)
+            file_size = 0
+            content_range = resp.headers.get("Content-Range", "")
+            if "/" in content_range:
+                tail = content_range.rsplit("/", 1)[-1].strip()
+                if tail and tail != "*":
+                    try:
+                        file_size = int(tail)
+                    except (ValueError, TypeError):
+                        pass
+            if file_size == 0 and "Content-Length" in resp.headers:
+                try:
+                    file_size = int(resp.headers["Content-Length"])
+                except (ValueError, TypeError):
+                    pass
+            filename = self._extract_filename(resp, url, final_url)
+            ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            return {
+                "url": final_url,
+                "filename": filename,
+                "size": file_size,
+                "content_type": ctype,
+            }
+
         # HEAD with redirects to find final URL and metadata
         try:
             async with session.head(
@@ -244,32 +269,28 @@ class DirectLinkClient:
                 allow_redirects=True,
                 ssl=False,
             ) as resp:
+                if resp.status == 405:
+                    pass
+                elif resp.status >= 400:
+                    raise ValueError(
+                        f"HTTP {resp.status} for {url}"
+                    )
+                else:
+                    return _build_meta(resp)
+
+            # Fallback for servers that reject HEAD with 405 Method Not Allowed
+            async with session.get(
+                url,
+                headers={"Range": "bytes=0-0"},
+                timeout=_TIMEOUT,
+                allow_redirects=True,
+                ssl=False,
+            ) as resp:
                 if resp.status >= 400:
                     raise ValueError(
                         f"HTTP {resp.status} for {url}"
                     )
-
-                # Get final URL (after redirects)
-                final_url = str(resp.url)
-
-                # Extract file size from Content-Length
-                file_size = 0
-                if "Content-Length" in resp.headers:
-                    try:
-                        file_size = int(resp.headers["Content-Length"])
-                    except (ValueError, TypeError):
-                        pass
-
-                # Extract filename
-                filename = self._extract_filename(
-                    resp, url, final_url
-                )
-
-                return {
-                    "url": final_url,
-                    "filename": filename,
-                    "size": file_size,
-                }
+                return _build_meta(resp)
 
         except WarpProxyError:
             raise

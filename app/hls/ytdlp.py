@@ -30,7 +30,11 @@ from app.hls.client import (
     read_proxy_url,
     redact_url,
 )
-from app.hls.extract import ExtractedStream
+from app.hls.extract import (
+    ExtractedStream,
+    _is_ad_stream_url,
+    _is_preview_stream_url,
+)
 from app.warp import get_active_socks5_url
 
 _YTDLP_SPEC_CACHE: Optional[bool] = None
@@ -197,7 +201,7 @@ def build_ytdlp_opts(
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
-        "playlistend": 1,
+        "playlistend": 1 if for_download else 5,
         "ignoreerrors": False,
         "nocheckcertificate": True,
         "geo_bypass": True,
@@ -292,6 +296,32 @@ def _collect_fallback_urls(
     return [u for _, _, u in scored[:5]]
 
 
+def _entry_rank_key(entry: Dict[str, Any], source_url: str) -> Tuple[int, int, int, float, int]:
+    """Rank multi-entry generic page extractions: non-ad & non-preview first, then longest/highest."""
+    urls_to_check: List[str] = []
+    for k in ("url", "webpage_url"):
+        val = entry.get(k)
+        if isinstance(val, str) and val:
+            urls_to_check.append(val)
+    fmts = entry.get("formats")
+    if isinstance(fmts, list):
+        for f in fmts[:4]:
+            if isinstance(f, dict) and isinstance(f.get("url"), str):
+                urls_to_check.append(f["url"])
+    is_ad = 1 if (urls_to_check and any(_is_ad_stream_url(u) for u in urls_to_check)) else 0
+    is_prev = 1 if (urls_to_check and any(_is_preview_stream_url(u, source_url) for u in urls_to_check)) else 0
+    has_media = 0 if (entry.get("url") or entry.get("requested_formats") or entry.get("formats")) else 1
+    try:
+        dur = float(entry.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    try:
+        height = int(entry.get("height") or 0)
+    except (TypeError, ValueError):
+        height = 0
+    return (is_ad, is_prev, has_media, -dur, -height)
+
+
 def _info_to_extracted(
     info: Dict[str, Any],
     source_url: str,
@@ -299,11 +329,17 @@ def _info_to_extracted(
     max_height: int = 0,
     used_proxy: bool = False,
 ) -> ExtractedStream:
-    # Unwrap single-entry playlists/wrappers.
+    # Unwrap playlists/wrappers, skipping ad or preview entries when multiple exist.
     if isinstance(info.get("entries"), list) and info["entries"]:
-        first_entry = next((e for e in info["entries"] if isinstance(e, dict)), None)
-        if first_entry is not None:
-            info = first_entry
+        dict_entries = [e for e in info["entries"] if isinstance(e, dict)]
+        if dict_entries:
+            non_ad = [
+                e for e in dict_entries
+                if _entry_rank_key(e, source_url)[0] == 0
+            ]
+            pool = non_ad if non_ad else dict_entries
+            pool.sort(key=lambda e: _entry_rank_key(e, source_url))
+            info = pool[0]
 
     title = str(info.get("title") or info.get("fulltitle") or "").strip()[:160]
     page_url = str(info.get("webpage_url") or source_url)

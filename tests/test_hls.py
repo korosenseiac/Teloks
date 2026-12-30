@@ -3233,6 +3233,189 @@ class TestUniversalHlsUpgrade(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(scan.url, f"subtitle playlist leaked as scan.url={scan.url!r}")
         self.assertEqual(scan.reason, "no-manifest")
 
+    async def test_trailing_slash_mp4_quality_ranking_and_ad_iframe_exclusion(self):
+        requested_paths: list[str] = []
+        mp4_head = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + (b"\x00" * 64)
+
+        async def watch_page(request: web.Request):
+            requested_paths.append(request.path)
+            html = (
+                "<html><head><title>Sample Clip 4K</title></head><body>"
+                "<video id='video-1' class='video-js' playsinline controls>"
+                "<source src='/get_file/0/tok_2160_very_long_token_value.mp4/?v=1' type='video/mp4' label='2160p'>"
+                "<source src='/get_file/0/tok_720_med_token.mp4/?v=1' type='video/mp4' label='720p' selected='true'>"
+                "<source src='/get_file/0/tok_480.mp4/?v=1' type='video/mp4' label='480p'>"
+                "</video>"
+                "<script>var routes = { profile: '/my/', user_profile: '/members/%ID%/' };</script>"
+                "<div class='thumb' data-preview='/preview/999.mp4'></div>"
+                "<iframe class='na' title='Spot 465324' width='728' height='90' "
+                "src='//a.labadena.com/api/spots/465324?p=1'></iframe>"
+                "<iframe src='https://svc.velvetloom.net/api/iframe?placement=0e81-abc' "
+                "scrolling='no' allow='autoplay'></iframe>"
+                "</body></html>"
+            )
+            return web.Response(text=html, content_type="text/html")
+
+        async def serve_get_file(request: web.Request):
+            requested_paths.append(request.path)
+            size_map = {
+                "tok_2160_very_long_token_value.mp4": 902972961,
+                "tok_720_med_token.mp4": 499388700,
+                "tok_480.mp4": 224541293,
+            }
+            fname = request.match_info["fname"]
+            total = size_map.get(fname, 100000000)
+            return web.Response(
+                status=206,
+                body=mp4_head,
+                headers={
+                    "Content-Type": "video/mp4",
+                    "Content-Range": f"bytes 0-{len(mp4_head) - 1}/{total}",
+                },
+            )
+
+        async def forbidden_route(request: web.Request):
+            requested_paths.append(request.path)
+            return web.Response(status=404, text="should not be requested")
+
+        app = web.Application()
+        app.router.add_get("/videos/12345/sample-clip/", watch_page)
+        app.router.add_get("/get_file/0/{fname}/", serve_get_file)
+        app.router.add_get("/my/", forbidden_route)
+        app.router.add_get("/preview/999.mp4", forbidden_route)
+
+        runner, base = await self._start_server(app)
+        client = _client_mod.HlsClient(proxy_url=None)
+        try:
+            page_url = f"{base}/videos/12345/sample-clip/"
+            with patch.object(_cfg, "HLS_MAX_HEIGHT", 0):
+                scan = await extract_mod.resolve_stream_from_page(client, page_url, limit=5)
+            self.assertEqual(scan.reason, "ok", str(scan))
+            self.assertEqual(scan.stream_type, "direct")
+            self.assertTrue(
+                (scan.url or "").endswith("/get_file/0/tok_2160_very_long_token_value.mp4/?v=1"),
+                scan.url,
+            )
+            self.assertTrue(any("tok_720_med_token.mp4/" in u for u in scan.fallback_urls), scan.fallback_urls)
+            self.assertTrue(any("tok_480.mp4/" in u for u in scan.fallback_urls), scan.fallback_urls)
+            self.assertNotIn("/my/", requested_paths)
+            self.assertNotIn("/preview/999.mp4", requested_paths)
+
+            # Respects HLS_MAX_HEIGHT=720 when configured
+            with patch.object(_cfg, "HLS_MAX_HEIGHT", 720):
+                scan_720 = await extract_mod.resolve_stream_from_page(client, page_url, limit=5)
+            self.assertEqual(scan_720.reason, "ok")
+            self.assertTrue(
+                (scan_720.url or "").endswith("/get_file/0/tok_720_med_token.mp4/?v=1"),
+                scan_720.url,
+            )
+        finally:
+            await client.close()
+            await runner.cleanup()
+
+    async def test_js_only_page_with_ad_iframe_and_preview_returns_no_manifest(self):
+        ad_iframe_hits = 0
+
+        async def js_only_page(request: web.Request):
+            html = (
+                "<html><head><title>JS Only Video</title></head><body>"
+                "<div id='player'></div>"
+                "<div data-preview='/preview/999.mp4'></div>"
+                "<iframe src='/ad-widget?placement=slot1' scrolling='no'></iframe>"
+                "<iframe width='300' height='250' src='/banner-300x250'></iframe>"
+                "<iframe src='https://svc.velvetloom.net/api/iframe?placement=xyz' scrolling='no'></iframe>"
+                "</body></html>"
+            )
+            return web.Response(text=html, content_type="text/html")
+
+        async def ad_iframe_ep(request: web.Request):
+            nonlocal ad_iframe_hits
+            ad_iframe_hits += 1
+            return web.Response(
+                text="<html><body><video src='/ad-clip.mp4'></video></body></html>",
+                content_type="text/html",
+            )
+
+        app = web.Application()
+        app.router.add_get("/videos/777/js-only/", js_only_page)
+        app.router.add_get("/ad-widget", ad_iframe_ep)
+        app.router.add_get("/banner-300x250", ad_iframe_ep)
+
+        runner, base = await self._start_server(app)
+        client = _client_mod.HlsClient(proxy_url=None)
+        try:
+            scan = await extract_mod.resolve_stream_from_page(
+                client, f"{base}/videos/777/js-only/", limit=5,
+            )
+            self.assertIsNone(scan.url, f"unexpected ad/preview URL leaked: {scan.url!r}")
+            self.assertEqual(scan.reason, "no-manifest")
+            self.assertEqual(ad_iframe_hits, 0)
+        finally:
+            await client.close()
+            await runner.cleanup()
+
+    async def test_kvs_unscramble_downloader_trailing_slash_and_ytdlp_ad_entry_filter(self):
+        from app.hls import ytdlp as ytdlp_mod
+
+        # 1. KVS function/0/ unscrambling + quality ordering + raw scrambled exclusion
+        lic = "$1234567890123456"
+        scrambled_hash = "0123456789abcdef0123456789abcdef"
+        raw_sd = f"https://site.example/get_file/1/{scrambled_hash}/100.mp4/"
+        raw_hd = f"https://site.example/get_file/1/{scrambled_hash}/100_1080p.mp4/"
+        expected_hd = extract_mod._kvs_unscramble_url(f"function/0/{raw_hd}", lic)
+        self.assertNotEqual(expected_hd, raw_hd)
+        kvs_html = (
+            "<script>var flashvars = {"
+            f"license_code: '{lic}', "
+            f"video_url: 'function/0/{raw_sd}', video_url_text: '480p', "
+            f"video_alt_url: 'function/0/{raw_hd}', video_alt_url_text: '1080p'"
+            "};</script>"
+        )
+        with patch.object(_cfg, "HLS_MAX_HEIGHT", 0):
+            manifests = extract_mod.find_manifests(kvs_html, "https://site.example/videos/100/demo/", limit=5)
+        self.assertTrue(manifests)
+        self.assertEqual(manifests[0], expected_hd)
+        self.assertNotIn(raw_sd, manifests)
+        self.assertNotIn(raw_hd, manifests)
+
+        # 2. Downloader trailing-slash .mp4/ helpers
+        self.assertEqual(
+            dl_mod._infer_stream_type_from_url("https://www.fullhd.to/get_file/0/abc123.mp4/?v=1"),
+            "direct",
+        )
+        self.assertEqual(
+            dl_mod._extension_of("https://www.fullhd.to/get_file/0/abc123.mp4/?v=1"),
+            ".mp4",
+        )
+        self.assertTrue(
+            dl_mod._is_m3u8_path("https://cdn.example/hls/master.m3u8/?tok=1")
+        )
+
+        # 3. yt-dlp multi-entry generic extraction skips ad entry and picks real video
+        multi_info = {
+            "_type": "playlist",
+            "entries": [
+                {
+                    "title": "Ad Video",
+                    "url": "https://cdn.velvetloom.net/video/ad-clip.mp4",
+                    "protocol": "https",
+                    "duration": 10,
+                    "height": 480,
+                },
+                {
+                    "title": "Main Feature",
+                    "url": "https://www.fullhd.to/get_file/0/real_video.mp4/?v=1",
+                    "protocol": "https",
+                    "duration": 1200,
+                    "height": 2160,
+                },
+            ],
+        }
+        ext_res = ytdlp_mod._info_to_extracted(multi_info, "https://www.fullhd.to/videos/100/demo/")
+        self.assertEqual(ext_res.reason, "ok")
+        self.assertEqual(ext_res.url, "https://www.fullhd.to/get_file/0/real_video.mp4/?v=1")
+        self.assertEqual(ext_res.title, "Main Feature")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,11 +98,26 @@ _BLOCKED_HOST_PARTS = (
     "facebook.net", "criteo", "taboola", "outbrain", "histats",
     "mc.yandex", "adnxs", "pubmatic", "rubiconproject", "smartadserver",
     "mgid.com", "revcontent", "onclickalgo", "acscdn", "alwingulla",
+    "adspyglass", "tapioni", "labadena", "velvetloom", "ourdreamai",
+    "tsyndicate", "trafficstars", "realsrv", "magsrv", "exosrv",
+    "adsco", "ero-advertising", "eroadvertising", "plugrush",
+    "clickadu", "galaksion", "bidgear", "bidvertiser", "richads",
+    "evadav", "rollerads", "mondiad", "onclkds", "onclickads",
+    "imasdk.googleapis.com", "stripchat", "chaturbate", "bongacams",
+    "livejasmin", "myfreecams", "cam4", "xlovecam", "jerkmate",
+    "camsoda", "flirt4free", "streamate",
 )
 
-_AD_PATH_MARKERS = ("/vast", "preroll", "/ads/", "adserver", "/popunder", "doubleclick", "googlesyndication")
+_AD_PATH_MARKERS = (
+    "/vast", "vast.xml", "preroll", "pre-roll", "/ads/", "/ad/", "adserver",
+    "adtag", "/popunder", "/banners/", "/spots/", "placement=",
+    "doubleclick", "googlesyndication",
+)
 
-_PREVIEW_PATH_MARKERS = ("/preview/", "preview.", "trailer", "teaser", "/thumbs/", "sprite")
+_PREVIEW_PATH_MARKERS = (
+    "/preview/", "preview.", "_preview.", "-preview.", "/previews/",
+    "/videos_screenshots/", "/thumbs/", "/thumbnails/", "trailer", "teaser", "sprite",
+)
 
 _STATIC_NON_STREAM_EXTS = (
     ".js", ".mjs", ".css", ".map", ".woff", ".woff2", ".ttf", ".eot", ".otf",
@@ -347,15 +362,15 @@ def _looks_like_manifest(url: str) -> bool:
     """True for an HLS manifest URL (query string preserved)."""
     if ".m3u8" not in url.lower():
         return False
-    return url.lower().split("?", 1)[0].endswith((".m3u8", ".m3u"))
+    return url.lower().split("?", 1)[0].rstrip("/").endswith((".m3u8", ".m3u"))
 
 
 def _looks_like_dash(url: str) -> bool:
-    return url.lower().split("?", 1)[0].endswith(".mpd")
+    return url.lower().split("?", 1)[0].rstrip("/").endswith(".mpd")
 
 
 def _looks_like_direct_video(url: str) -> bool:
-    return url.lower().split("?", 1)[0].endswith(_DIRECT_VIDEO_EXTS)
+    return url.lower().split("?", 1)[0].rstrip("/").endswith(_DIRECT_VIDEO_EXTS)
 
 
 def _is_blocked_url(url: str) -> bool:
@@ -568,7 +583,10 @@ _TAP_JS_TEMPLATE = r"""
     const low = String(u).toLowerCase();
     return low.indexOf('doubleclick') !== -1 || low.indexOf('googlesyndication') !== -1
       || low.indexOf('/vast') !== -1 || low.indexOf('preroll') !== -1
-      || low.indexOf('adserver') !== -1 || low.indexOf('/ads/') !== -1;
+      || low.indexOf('adserver') !== -1 || low.indexOf('/ads/') !== -1
+      || low.indexOf('velvetloom') !== -1 || low.indexOf('adspyglass') !== -1
+      || low.indexOf('labadena') !== -1 || low.indexOf('ourdreamai') !== -1
+      || low.indexOf('placement=') !== -1 || low.indexOf('/spots/') !== -1;
   };
   const recordHls = (raw) => {
     try {
@@ -588,7 +606,7 @@ _TAP_JS_TEMPLATE = r"""
         return;
       }
       const low = u.toLowerCase();
-      const basePath = low.split('?')[0];
+      const basePath = low.split('?')[0].replace(/\/+$/, '');
       if (low.indexOf('.m3u8') !== -1 || basePath.endsWith('.m3u')) {
         recordHls(u);
       } else if (basePath.endsWith('.mpd') || low.indexOf('.mpd?') !== -1) {
@@ -1656,12 +1674,22 @@ async def resolve_stream_with_browser(
                     except Exception:
                         cdp = None
 
+                def _is_ad_frame_req(req_obj) -> bool:
+                    try:
+                        frm = getattr(req_obj, "frame", None)
+                        f_url = str(getattr(frm, "url", "") or "") if frm is not None else ""
+                        if f_url and f_url.startswith(("http://", "https://")) and _is_ad_manifest(f_url):
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
                 def _on_request(request) -> None:
                     nonlocal requests_seen, last_request_at, fallback_req, fallback_url, fallback_seen_at
                     requests_seen += 1
                     try:
                         req_url = request.url
-                        if _is_blocked_url(req_url) or _is_ad_manifest(req_url):
+                        if _is_blocked_url(req_url) or _is_ad_manifest(req_url) or _is_ad_frame_req(request):
                             return
                         last_request_at = time.time()
                         cand_abs = urljoin(page_url, req_url)
@@ -1679,14 +1707,14 @@ async def resolve_stream_with_browser(
                 async def _inspect_response(response) -> None:
                     try:
                         resp_url = response.url
-                        if not resp_url or _is_ad_manifest(resp_url):
+                        req = getattr(response, "request", None)
+                        if not resp_url or _is_ad_manifest(resp_url) or _is_ad_frame_req(req):
                             return
                         abs_url = urljoin(page_url, resp_url)
                         headers_map = dict(getattr(response, "headers", None) or {})
                         ctype = (headers_map.get("content-type") or headers_map.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                         cl = _parse_int_header(headers_map, "content-length")
                         total_len = _parse_range_total(headers_map) or cl
-                        req = getattr(response, "request", None)
                         rtype = ""
                         try:
                             rtype = str(getattr(req, "resource_type", "") or "").lower()

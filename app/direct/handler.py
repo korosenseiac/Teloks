@@ -1424,6 +1424,107 @@ async def direct_link_handler(bot: Client, message: Message) -> None:
     )
 
 
+async def _resolve_and_download_html_video_page(
+    message: Message,
+    status_msg: Message,
+    page_url: str,
+    cancel_kb: Any,
+    *,
+    file_index: int = 0,
+    file_total: int = 0,
+) -> Optional[Tuple[str, str, int]]:
+    """Resolve an HTML video page and download its main stream to a temp MP4.
+
+    Used when ``process_direct_download`` encounters an HTML webpage (e.g. in a
+    multi-link Direct batch of video page URLs) instead of a binary file.
+    Returns ``(temp_mp4_path, mp4_display_name, mp4_size)`` or ``None`` when
+    the page does not embed a resolvable video stream.
+    """
+    from app.config import HLS_ENABLED, HLS_PAGE_EXTRACT
+
+    if not (HLS_ENABLED and HLS_PAGE_EXTRACT):
+        return None
+
+    from app.hls.client import AUTO_PROXY
+    from app.hls.handler import (
+        _call_download_hls,
+        _choose_job_filename,
+        _merge_request_context,
+        _resolve_page_manifest,
+    )
+
+    resolved = await _resolve_page_manifest(message, page_url, notify_browser=False)
+    if resolved.stage1_error or not resolved.url:
+        return None
+
+    eff_page = resolved.page_url or page_url
+    file_name = _choose_job_filename(resolved.url, eff_page, resolved.title)
+    mp4_name = f"{os.path.splitext(file_name)[0]}.mp4"
+    req_headers, req_cookies = _merge_request_context(
+        resolved.url, eff_page, resolved.headers, resolved.cookies,
+    )
+
+    work_dir = tempfile.mkdtemp(prefix="direct_page_")
+    holder: Dict[str, Optional[ProgressTracker]] = {"tracker": None}
+
+    def _on_meta(estimated: int) -> None:
+        if holder["tracker"] is not None:
+            return
+        est = max(0, int(estimated or 0))
+        holder["tracker"] = ProgressTracker(
+            status_msg,
+            mp4_name,
+            est,
+            file_index=file_index,
+            file_total=file_total,
+            reply_markup=cancel_kb,
+        )
+        holder["tracker"].start()
+
+    def _on_chunk(n: int) -> None:
+        cur = holder["tracker"]
+        if cur is not None:
+            cur.add_downloaded(n)
+
+    async def _status_cb(text: str) -> None:
+        if holder["tracker"] is not None and text.startswith("⬇️ Memuat turun"):
+            return
+        prefix = f"[{file_index}/{file_total}] " if (file_index and file_total > 1) else ""
+        await safe_edit(status_msg, f"{prefix}{text}", reply_markup=cancel_kb)
+
+    try:
+        res = await _call_download_hls(
+            resolved.url,
+            file_name,
+            headers=req_headers,
+            cookies=req_cookies,
+            status_cb=_status_cb,
+            on_chunk=_on_chunk,
+            on_meta=_on_meta,
+            out_dir=work_dir,
+            proxy_url=None if resolved.force_direct else AUTO_PROXY,
+            cookie_entries=resolved.cookie_entries or None,
+            stream_type=resolved.stream_type or "hls",
+            audio_url=resolved.audio_url,
+            audio_headers=resolved.audio_headers,
+            fallback_urls=resolved.fallback_urls or None,
+            initial_playlist_text=resolved.manifest_text or "",
+            page_url=page_url,
+        )
+        if not res.converted or not res.path or not os.path.exists(res.path):
+            return None
+        dest_path = os.path.join(
+            tempfile.gettempdir(),
+            f"direct_link_{random.randint(100000, 999999)}_{res.name}",
+        )
+        shutil.move(res.path, dest_path)
+        return dest_path, res.name, int(res.size or os.path.getsize(dest_path))
+    finally:
+        if holder["tracker"] is not None:
+            await holder["tracker"].stop()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 async def _load_custom_thumb_from_message(
     bot: Client,
     message: Message,
@@ -1578,9 +1679,24 @@ async def process_direct_download(
             file_size = metadata.get("size", 0)
             file_name = metadata.get("filename", "unknown_file")
             final_url = metadata.get("url", single_url)
+            content_type = str(metadata.get("content_type") or "").lower()
 
             is_arch = is_archive(file_name)
             is_video = is_direct_video(file_name)
+            already_downloaded_video = False
+
+            if (
+                not is_arch
+                and not is_video
+                and content_type in ("text/html", "application/xhtml+xml")
+            ):
+                page_dl = await _resolve_and_download_html_video_page(
+                    message, status_msg, final_url, cancel_kb,
+                )
+                if page_dl is not None:
+                    temp_video_path, file_name, file_size = page_dl
+                    is_video = True
+                    already_downloaded_video = True
 
             if skip_non_videos and not is_arch and not is_video:
                 await safe_edit(status_msg, "❌ Fail ini bukannya video. Melangkau (skip).")
@@ -1632,14 +1748,16 @@ async def process_direct_download(
 
             thumb_raw = custom_thumb_raw
             video_meta: Optional[Dict[str, int]] = None
-            temp_video_path = None
+            if not already_downloaded_video:
+                temp_video_path = None
 
             if is_video:
                 try:
-                    temp_video_path = await _download_video_to_temp(
-                        direct_client, final_url, file_name, file_size,
-                        on_download_chunk=tracker.add_downloaded,
-                    )
+                    if not already_downloaded_video:
+                        temp_video_path = await _download_video_to_temp(
+                            direct_client, final_url, file_name, file_size,
+                            on_download_chunk=tracker.add_downloaded,
+                        )
 
                     if needs_mp4_conversion(file_name):
                         _conv = await convert_direct_video_to_mp4(
@@ -1870,9 +1988,29 @@ async def process_direct_download(
             file_size = metadata.get("size", 0)
             file_name = metadata.get("filename", "unknown_file")
             final_url = metadata.get("url", current_url)
+            content_type = str(metadata.get("content_type") or "").lower()
 
             is_arch = is_archive(file_name)
             is_video = is_direct_video(file_name)
+            already_downloaded_video = False
+
+            if (
+                not is_arch
+                and not is_video
+                and content_type in ("text/html", "application/xhtml+xml")
+            ):
+                page_dl = await _resolve_and_download_html_video_page(
+                    message,
+                    status_msg,
+                    final_url,
+                    cancel_kb,
+                    file_index=link_idx,
+                    file_total=total_links,
+                )
+                if page_dl is not None:
+                    temp_video_path, file_name, file_size = page_dl
+                    is_video = True
+                    already_downloaded_video = True
 
             if skip_non_videos and not is_arch and not is_video:
                 skipped_count += 1
@@ -1940,10 +2078,11 @@ async def process_direct_download(
                 video_meta = None
 
                 if is_video:
-                    temp_video_path = await _download_video_to_temp(
-                        direct_client, final_url, file_name, file_size,
-                        on_download_chunk=tracker.add_downloaded,
-                    )
+                    if not already_downloaded_video:
+                        temp_video_path = await _download_video_to_temp(
+                            direct_client, final_url, file_name, file_size,
+                            on_download_chunk=tracker.add_downloaded,
+                        )
 
                     if needs_mp4_conversion(file_name):
                         _conv = await convert_direct_video_to_mp4(

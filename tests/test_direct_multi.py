@@ -909,6 +909,66 @@ class TestDirectConversionAndMultiOrdering(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sent, total), (3, 3))
         self.assertEqual(delivered_order, [401, 402, 403])
 
+    async def test_multi_link_html_video_page_resolves_to_mp4_in_order(self):
+        urls = [
+            "https://www.fullhd.to/videos/1001/sample-one/",
+            "https://www.fullhd.to/videos/1002/sample-two/",
+        ]
+        user_id = 8501
+        msg, status_msg = _make_user_message(user_id, "\n".join(urls))
+        slot = process_registry.reserve_process(user_id, "direct", status_msg=status_msg)
+
+        class _HtmlPageClient:
+            async def resolve(self, u):
+                return {"url": u, "filename": "file", "size": 0, "content_type": "text/html"}
+
+            async def close(self):
+                pass
+
+        async def fake_page_dl(message, status, page_url, cancel_kb, *, file_index=0, file_total=0):
+            fd, path = tempfile.mkstemp(suffix=".mp4")
+            os.close(fd)
+            with open(path, "wb") as fh:
+                fh.write(b"\x00\x00\x00\x18ftypisom" + b"0" * 512)
+            name = f"clip_{file_index}.mp4"
+            return path, name, os.path.getsize(path)
+
+        uploaded_names = []
+        next_mid = [500]
+
+        async def fake_upload(bot, uc, uid, streamer, fname, fsize, **kw):
+            next_mid[0] += 1
+            mid = next_mid[0]
+            uploaded_names.append(fname)
+            return direct_handler.StagedMedia(
+                raw_media=f"video_fid_{mid}", kind="video", name=fname, size=fsize, item_id=mid
+            ), False
+
+        album_items = []
+
+        async def fake_album(bot, uid, items, **kw):
+            album_items.append([it.name for it in items])
+            return len(items)
+
+        with patch.object(direct_handler, "DirectLinkClient", return_value=_HtmlPageClient()), \
+             patch.object(direct_handler.manager, "get_client", new=AsyncMock(return_value=MagicMock())), \
+             patch.object(direct_handler, "_resolve_and_download_html_video_page", side_effect=fake_page_dl), \
+             patch.object(direct_handler, "_get_video_metadata", new=AsyncMock(return_value={"duration": 120, "width": 1920, "height": 1080})), \
+             patch.object(direct_handler, "_generate_video_thumb", new=AsyncMock(return_value=None)), \
+             patch.object(direct_handler, "_upload_media_for_user", side_effect=fake_upload), \
+             patch.object(direct_handler, "send_staged_album", side_effect=fake_album), \
+             patch.object(direct_handler, "safe_edit", new=AsyncMock()), \
+             patch.object(direct_handler, "clear_reply_markup", new=AsyncMock()), \
+             patch("app.direct.handler.asyncio.sleep", side_effect=_yield_sleep):
+            await direct_handler.process_direct_download(
+                MagicMock(), user_id, msg, status_msg,
+                urls=urls, send_single=False, enable_caption=False,
+                slot_sid=slot.sid,
+            )
+
+        self.assertEqual(uploaded_names, ["clip_1.mp4", "clip_2.mp4"])
+        self.assertEqual(album_items, [["clip_1.mp4", "clip_2.mp4"]])
+
 
 if __name__ == "__main__":
     unittest.main()
