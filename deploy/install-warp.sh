@@ -65,7 +65,8 @@ ok() {
   || die "Invalid WARP_MTU: $WARP_MTU (expected 576..1500)"
 [[ "$WARP_KEEPALIVE" =~ ^[0-9]+$ ]] && [ "$WARP_KEEPALIVE" -ge 0 ] && [ "$WARP_KEEPALIVE" -le 300 ] \
   || die "Invalid WARP_KEEPALIVE: $WARP_KEEPALIVE (expected 0..300)"
-[[ "$WARP_ENDPOINT" =~ ^[A-Za-z0-9._:\[\]-]+$ ]] \
+WARP_ENDPOINT_RE='^[][A-Za-z0-9._:-]+$'
+[[ "$WARP_ENDPOINT" =~ $WARP_ENDPOINT_RE ]] \
   || die "Invalid WARP_ENDPOINT: $WARP_ENDPOINT"
 case "$WARP_DATA_DIR" in
   *$'\n'*|*$'\r'*|*$'"'*|"") die "Invalid WARP_DATA_DIR" ;;

@@ -9,6 +9,15 @@ import asyncio
 # user_id -> Client
 temp_clients = {}
 
+LOGIN_CODE_MIN_LENGTH = 5
+LOGIN_CODE_MAX_LENGTH = 6
+
+
+def _format_code_display(code: str) -> str:
+    slots = list(code[:LOGIN_CODE_MAX_LENGTH])
+    slots.extend("_" for _ in range(LOGIN_CODE_MAX_LENGTH - len(slots)))
+    return " ".join(slots)
+
 def get_cancel_keyboard():
     """Get keyboard with just a cancel button."""
     return InlineKeyboardMarkup([
@@ -284,7 +293,7 @@ async def handle_auth_message(client: Client, message: Message):
                     "Masukkan kod yang Telegram bagi.\n\n"
                     "⚠️ **JANGAN HANTAR KOD SEBAGAI TEKS** (Nanti Error).\n"
                     "👇 **Guna butang bawah ni untuk masukkan kod:**\n"
-                    "Kod: `_ _ _ _ _`",
+                    f"Kod: `{_format_code_display('')}`",
                     reply_markup=get_login_keyboard()
                 )
             except Exception as e:
@@ -308,7 +317,7 @@ async def handle_auth_message(client: Client, message: Message):
             
             # Update the display with a warning
             current_code = state["data"].get("temp_code", "")
-            display = " ".join(list(current_code)) + " _" * (5 - len(current_code)) if current_code else "_ _ _ _ _"
+            display = _format_code_display(current_code)
             
             await message.reply_text(
                 "4️⃣ **Last Part**\n"
@@ -367,10 +376,12 @@ async def handle_login_callback(client: Client, callback_query: CallbackQuery):
     current_code = state["data"].get("temp_code", "")
     
     if action.isdigit():
-        if len(current_code) < 5:
+        if len(current_code) < LOGIN_CODE_MAX_LENGTH:
             current_code += action
             state["data"]["temp_code"] = current_code
             await update_code_display(callback_query, current_code)
+        else:
+            await callback_query.answer(f"Maksimum {LOGIN_CODE_MAX_LENGTH} digit.")
     
     elif action == "del":
         current_code = current_code[:-1]
@@ -378,16 +389,16 @@ async def handle_login_callback(client: Client, callback_query: CallbackQuery):
         await update_code_display(callback_query, current_code)
         
     elif action == "done":
-        if len(current_code) != 5:
-             await callback_query.answer("Kod mesti 5 digit.", show_alert=True)
-             return
+        if not (LOGIN_CODE_MIN_LENGTH <= len(current_code) <= LOGIN_CODE_MAX_LENGTH):
+            await callback_query.answer("Kod mesti 5 atau 6 digit.", show_alert=True)
+            return
         
         # Proceed with login
         await callback_query.message.edit_text("🔄 Memeriksa kod...")
         await process_login_code(client, callback_query.message, user_id, current_code)
 
 async def update_code_display(callback_query, code):
-    display = " ".join(list(code)) + " _" * (5 - len(code))
+    display = _format_code_display(code)
     try:
         await callback_query.message.edit_text(
             "4️⃣ **Last Part**\n"
